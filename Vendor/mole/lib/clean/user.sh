@@ -166,6 +166,40 @@ clean_trash() {
     fi
 }
 
+# Check whether a candidate user-cache root overlaps an env-relocated tool home
+# (CARGO_HOME, RUSTUP_HOME) so the generic ~/Library/Caches/* sweep never wipes
+# tool binaries, credentials or installed toolchains when relocated there.
+_user_cache_overlaps_relocated_tool_home() {
+    local candidate="${1%/}"
+    local candidate_physical="${2:-}"
+    local raw_home trimmed home_physical candidate_probe home_probe
+    for raw_home in "${CARGO_HOME:-}" "${RUSTUP_HOME:-}"; do
+        [[ -n "$raw_home" && "$raw_home" == /* ]] || continue
+        case "$raw_home" in
+            *'/../'* | */.. | .. | *$'\n'* | *$'\r'*) continue ;;
+        esac
+        trimmed="${raw_home%/}"
+        [[ -n "$trimmed" ]] || continue
+        home_physical=""
+        if [[ -d "$trimmed" ]]; then
+            home_physical=$(cd -P "$trimmed" 2> /dev/null && pwd -P) || home_physical=""
+        fi
+        for candidate_probe in "$candidate" "$candidate_physical"; do
+            [[ -n "$candidate_probe" ]] || continue
+            for home_probe in "$trimmed" "$home_physical"; do
+                [[ -n "$home_probe" ]] || continue
+                case "$home_probe" in
+                    "$candidate_probe" | "$candidate_probe"/*) return 0 ;;
+                esac
+                case "$candidate_probe" in
+                    "$home_probe"/*) return 0 ;;
+                esac
+            done
+        done
+    done
+    return 1
+}
+
 # Re-resolve the Deno root at the deletion boundary and refuse any candidate
 # that has become it, or that now contains it. Excluding the root while the
 # candidate list is built only proves where it pointed at that moment: a
@@ -182,6 +216,9 @@ _user_cache_deno_delete_guard() {
     local candidate_physical=""
     if [[ -d "$candidate" ]]; then
         candidate_physical=$(cd -P "$candidate" 2> /dev/null && pwd -P) || return 1
+    fi
+    if _user_cache_overlaps_relocated_tool_home "$candidate" "$candidate_physical"; then
+        return 1
     fi
     local deno_physical=""
     if [[ -d "$deno_root" ]]; then
@@ -354,7 +391,9 @@ clean_user_essentials() {
             # zsh completion rebuilds from (#2110); the Homebrew section runs
             # `brew cleanup` for downloads, like Mole Mac's downloads-only row.
             case "${user_cache_target##*/}" in
-                Google | mbx | Homebrew) continue ;;
+                # The Browsers row owns Ardia's Chromium caches. Keep its Sparkle state.
+                # TypeScript's typings cache is owned by clean_dev_frontend with editor guards.
+                Google | mbx | Homebrew | com.ardia.browser | typescript | TypeScript) continue ;;
             esac
             # Another Chromium browser keeps its live cache in a plain folder
             # here the way Chrome does under Google; leave it while that
@@ -366,10 +405,16 @@ clean_user_essentials() {
             case "$deno_cache_root" in
                 "$user_cache_target" | "$user_cache_target"/*) continue ;;
             esac
-            if [[ -n "$deno_physical_root" && -d "$user_cache_target" ]]; then
-                local user_cache_physical_target=""
+            local user_cache_physical_target=""
+            if [[ -d "$user_cache_target" ]]; then
                 user_cache_physical_target=$(cd -P "$user_cache_target" 2> /dev/null && pwd -P) ||
                     user_cache_physical_target=""
+            fi
+            if _user_cache_overlaps_relocated_tool_home "$user_cache_target" "$user_cache_physical_target"; then
+                debug_log "User app cache: kept ${user_cache_target##*/}, holds relocated Rust tool home"
+                continue
+            fi
+            if [[ -n "$deno_physical_root" && -n "$user_cache_physical_target" ]]; then
                 case "$deno_physical_root" in
                     "$user_cache_physical_target" | "$user_cache_physical_target"/*) continue ;;
                 esac
@@ -1141,9 +1186,10 @@ clean_brave_old_versions() {
         is_brave_browser_running "${app_paths[@]}"
 }
 
-# Finder metadata (.DS_Store).
+# Home .DS_Store cleanup. AppleDouble metadata is not removed here; external
+# volumes handle those files separately, gated by PROTECT_FINDER_METADATA.
 clean_finder_metadata() {
-    if [[ "$PROTECT_FINDER_METADATA" == "true" ]]; then
+    if [[ "${PROTECT_DS_STORE:-false}" == "true" ]]; then
         return
     fi
     clean_ds_store_tree "$HOME" "Home directory, .DS_Store"
@@ -2054,9 +2100,8 @@ clean_external_volume_target() {
         -o -path "$volume_pattern/.DocumentRevisions-V100"
         -o -path "$volume_pattern/.AppInstallationStaging" \) -prune -o
     )
-    if [[ "$PROTECT_FINDER_METADATA" == "true" ]]; then
-        # The whitelist row protects Finder metadata as a whole, so no
-        # AppleDouble file is a candidate while it is active.
+    if [[ "${PROTECT_FINDER_METADATA:-false}" == "true" ]]; then
+        # The Finder metadata whitelist row keeps AppleDouble `._*` files.
         : > "$metadata_scan_file" || true
     else
         run_with_timeout "$metadata_scan_timeout" find -P "$volume" "${metadata_exclusions[@]}" \
@@ -2128,7 +2173,7 @@ clean_external_volume_target() {
         fi
     done
 
-    if [[ "$PROTECT_FINDER_METADATA" != "true" ]]; then
+    if [[ "${PROTECT_DS_STORE:-false}" != "true" ]]; then
         local finder_rc=0
         clean_ds_store_tree "$volume" "${volume_name} volume, .DS_Store" \
             "$metadata_scan_errors" "${metadata_exclusions[@]}" || finder_rc=$?
@@ -2201,6 +2246,51 @@ clean_external_volume_target() {
     return 0
 }
 
+# A profile can be redirected after discovery. Check the physical parent
+# again when the shared guard binds the item and at the final removal.
+_ardia_cache_path_is_physical() {
+    local target="$1"
+    local physical_home="" physical_target=""
+    physical_home=$(cd -P "$HOME" 2> /dev/null && pwd -P) || return 1
+    physical_target=$(cd -P "$target" 2> /dev/null && pwd -P) || return 1
+    local expected="${physical_home%/}${target#"${HOME%/}"}"
+    [[ "$physical_target" == "$expected" ]]
+}
+
+_ardia_cache_owner_state() {
+    local item="${_MOLE_DEV_GUARDED_PATH:-}"
+    if [[ -n "$item" ]]; then
+        local parent="${item%/*}"
+        _ardia_cache_path_is_physical "$parent" || return 2
+    fi
+    mole_pgrep_any -x "Ardia" -f '/Ardia[.]app/'
+}
+
+# The Ardia 0.2.49 layout in #2125 splits Chromium's caches across two
+# roots. Service Worker storage can hold sites' offline data.
+_clean_ardia_browser_caches() {
+    local cache="$HOME/Library/Caches/com.ardia.browser/Chromium"
+    local support="$HOME/Library/Application Support/com.ardia.browser/Chromium"
+    [[ -d "$cache" || -d "$support" ]] || return 0
+
+    local leaf
+    local -a targets=()
+    for leaf in \
+        "$cache"/{Default,Profile\ *}/{Cache,Code\ Cache} \
+        "$support"/{Default,Profile\ *}/{GPUCache,DawnGraphiteCache,DawnWebGPUCache} \
+        "$support"/{GraphiteDawnCache,component_crx_cache,extensions_crx_cache}; do
+        [[ -d "$leaf" ]] || continue
+        _ardia_cache_path_is_physical "$leaf" || continue
+        targets+=("$leaf"/*)
+    done
+    [[ ${#targets[@]} -gt 0 ]] || return 0
+    local _MOLE_DEV_PROCESS_GUARD_UNKNOWN_REASON="process or cache path state unknown"
+    local rc=0
+    _dev_safe_clean_process_guarded _ardia_cache_owner_state "Ardia" "Ardia cache" \
+        "${targets[@]}" "Ardia cache" || rc=$?
+    [[ $rc -le 1 ]] || return "$rc"
+}
+
 # Browser caches (Safari/Chrome/Edge/Firefox).
 clean_browsers() {
     # Refusal reason for the browser process guards below.
@@ -2269,6 +2359,7 @@ clean_browsers() {
         fi
     fi
     safe_clean ~/Library/Caches/com.microsoft.edgemac/* "Edge cache"
+    _clean_ardia_browser_caches || return $?
     # Arc Browser.
     if [[ -d ~/Library/Application\ Support/Arc ]]; then
         safe_clean ~/Library/Caches/company.thebrowser.Browser/* "Arc cache"
@@ -2471,6 +2562,18 @@ clean_browsers() {
 }
 
 # Cloud storage caches.
+_baidu_netdisk_code_cache_process_state() {
+    # The shared process guard passes the candidate here at preview and deletion.
+    # A linked directory could redirect the cleanup outside Baidu's sandbox.
+    local ancestor="${_MOLE_DEV_GUARDED_PATH:-}"
+    [[ -d "$ancestor" ]] || return 2
+    while [[ "$ancestor" != "$HOME" ]]; do
+        [[ "$ancestor" == "$HOME/"* && ! -L "$ancestor" ]] || return 2
+        ancestor="${ancestor%/*}"
+    done
+    mole_pgrep_any -x "BaiduNetdisk" -f '/BaiduNetdisk[.]app/Contents/'
+}
+
 clean_cloud_storage() {
     if [[ "${MO_DEBUG:-0}" == "1" ]]; then
         echo "[DEBUG] Cleaning cloud storage caches..." >&2
@@ -2509,6 +2612,17 @@ clean_cloud_storage() {
         note_activity
     fi
     safe_clean ~/Library/Caches/com.baidu.netdisk "Baidu Netdisk cache"
+    local baidu_code="$HOME/Library/Containers/com.baidu.netdisk/Data/Library/Application Support/baidunetdisk/Code Cache"
+    if has_full_disk_access && [[ -d "$baidu_code/js" || -d "$baidu_code/wasm" ]]; then
+        local _MOLE_DEV_PROCESS_GUARD_UNKNOWN_REASON="process or cache path state unknown"
+        # Chromium-generated JavaScript and WebAssembly only. Keep downloads,
+        # session storage, IndexedDB and other app data outside these leaves.
+        local baidu_rc=0
+        _dev_safe_clean_process_guarded _baidu_netdisk_code_cache_process_state \
+            "Baidu Netdisk" "Baidu Netdisk code cache" \
+            "$baidu_code/js" "$baidu_code/wasm" "Baidu Netdisk code cache" || baidu_rc=$?
+        [[ $baidu_rc -le 1 ]] || return "$baidu_rc"
+    fi
     safe_clean ~/Library/Caches/com.alibaba.teambitiondisk "Alibaba Cloud cache"
     safe_clean ~/Library/Caches/com.box.desktop "Box cache"
     local onedrive_state=0
@@ -3251,6 +3365,96 @@ jetbrains_stale_version_dirs() {
         '
 }
 
+# Where the system-wide JetBrains IDEs live; tests point it at a fixture.
+_JETBRAINS_SYSTEM_APP_ROOT="/Applications"
+
+# Print the data directory name (GoLand2025.2) of each JetBrains IDE installed
+# where IDEs and Toolbox put them: /Applications and ~/Applications, one
+# folder deep, and Toolbox 1.x's apps/<product>/ch-*/<build>/. Every current
+# IDE writes it to Contents/Resources/product-info.json as dataDirectoryName,
+# the folder it uses under ~/Library/Caches/JetBrains. An IDE without that
+# file (Contents/bin/idea.properties marks one) names it in Info.plist as
+# JVMOptions.Properties["idea.paths.selector"], as IDEs before 2020 did.
+# Fails when one cannot be read, so an unreadable IDE is never taken for an
+# absent one; a name that is not <Product><YYYY.N> names no versioned folder
+# and is skipped.
+jetbrains_installed_selectors() {
+    local toolbox_apps="$HOME/Library/Application Support/JetBrains/Toolbox/apps"
+    local app info selector rc
+    for app in "$_JETBRAINS_SYSTEM_APP_ROOT"/*.app "$_JETBRAINS_SYSTEM_APP_ROOT"/*/*.app \
+        "$HOME/Applications"/*.app "$HOME/Applications"/*/*.app \
+        "$toolbox_apps"/*/ch-*/*/*.app; do
+        info="$app/Contents/Resources/product-info.json"
+        rc=0
+        if [[ -f "$info" ]]; then
+            selector=$(run_with_timeout "$MOLE_TIMEOUT_QUICK_DETECT_SEC" \
+                /usr/bin/plutil -extract dataDirectoryName raw -o - "$info" 2> /dev/null) || rc=$?
+        elif [[ -f "$app/Contents/bin/idea.properties" ]]; then
+            selector=$(run_with_timeout "$MOLE_TIMEOUT_QUICK_DETECT_SEC" /usr/libexec/PlistBuddy \
+                -c 'Print :JVMOptions:Properties:idea.paths.selector' "$app/Contents/Info.plist" 2> /dev/null) || rc=$?
+        else
+            continue
+        fi
+        mole_rc_signal "$rc" && return "$rc"
+        [[ $rc -eq 0 ]] || return 1
+        [[ "$selector" =~ ^[A-Za-z][A-Za-z0-9]*[0-9]{4}\.[0-9]+$ ]] || continue
+        printf '%s\n' "$selector"
+    done
+    return 0
+}
+
+# List the versioned folders in a JetBrains cache root (GoLand2020.3) that no
+# installed IDE names: the caches of a removed IDE, or of the version before
+# an upgrade. Fails when the installed IDEs cannot all be read.
+jetbrains_unused_cache_dirs() {
+    local caches="$1" installed="" rc=0 dir name
+    [[ -d "$caches" && ! -L "$caches" ]] || return 0
+    installed=$(jetbrains_installed_selectors) || rc=$?
+    [[ $rc -eq 0 ]] || return "$rc"
+    for dir in "$caches"/*; do
+        [[ -d "$dir" && ! -L "$dir" ]] || continue
+        name="${dir##*/}"
+        [[ "$name" =~ ^[A-Za-z][A-Za-z0-9]*[0-9]{4}\.[0-9]+$ ]] || continue
+        # APFS ignores case, so a folder an IDE names in other case is its own.
+        grep -Fxiq -- "$name" <<< "$installed" && continue
+        printf '%s\n' "$name"
+    done
+    return 0
+}
+
+# The JetBrains products that kept per-version folders straight in ~/Library
+# before 2020.1, as their folder names spell them.
+_JETBRAINS_LEGACY_PRODUCTS="IntelliJIdea|IdeaIC|IdeaIE|PyCharm|PyCharmCE|PyCharmEdu|WebStorm|PhpStorm|GoLand|CLion|RubyMine|DataGrip|AppCode|Rider"
+
+# List the folders in $1 (~/Library/Application Support) where a JetBrains IDE
+# from 2019 or earlier kept its plugins (GoLand2019.3) and that no installed
+# IDE names. 2020.1 moved everything under JetBrains/, so no current IDE reads
+# them. Only a review row reads this list: an IDE outside the folders
+# jetbrains_installed_selectors searches, such as one on an external disk or in
+# a custom Toolbox location, still uses its folder, and plugin builds for those
+# versions may no longer download. Fails when the installed IDEs cannot all be
+# read.
+jetbrains_legacy_plugin_dirs() {
+    local support="$1" installed="" rc=0 dir name
+    [[ -d "$support" && ! -L "$support" ]] || return 0
+    local -a candidates=()
+    for dir in "$support"/*20[01][0-9].[0-9]*; do
+        [[ -d "$dir" && ! -L "$dir" ]] || continue
+        name="${dir##*/}"
+        [[ "$name" =~ ^($_JETBRAINS_LEGACY_PRODUCTS)20[01][0-9]\.[0-9]+$ ]] || continue
+        candidates+=("$name")
+    done
+    [[ ${#candidates[@]} -gt 0 ]] || return 0
+    installed=$(jetbrains_installed_selectors) || rc=$?
+    [[ $rc -eq 0 ]] || return "$rc"
+    for name in "${candidates[@]}"; do
+        # APFS ignores case, so a folder an IDE names in other case is its own.
+        grep -Fxiq -- "$name" <<< "$installed" && continue
+        printf '%s\n' "$name"
+    done
+    return 0
+}
+
 # A basic ("...", with only \" and \\ escapes) or literal ('...') TOML key, as
 # Codex writes `[projects."<path>"]`; anything else prints nothing.
 _mole_toml_quoted_key() {
@@ -3581,6 +3785,23 @@ docker_df_review_segment() {
 # instead of adding up; rows still print one by one in their usual order.
 # The report takes a row's result from here when it was queued and measures
 # inline otherwise, so a row missing from this list is only slower.
+# Include old generations alongside the owner-resolved store. The Library
+# default can exist without any installed binary resolving to it.
+_mole_pnpm_review_paths() {
+    local path identity
+    local -a seen=()
+    for path in "$HOME/Library/pnpm/store" "${_MOLE_PNPM_STORE_PATHS[@]+"${_MOLE_PNPM_STORE_PATHS[@]}"}"; do
+        [[ "${path##*/}" =~ ^v[0-9]+$ ]] && path="${path%/*}"
+        [[ "$path" != "/" && -d "$path" && ! -L "$path" ]] || continue
+        identity=$(mole_path_identity "$path")
+        if [[ ${#seen[@]} -gt 0 ]] && mole_identity_in_list "$identity" "${seen[@]}"; then
+            continue
+        fi
+        seen+=("$identity")
+        printf '%s\n' "$path"
+    done
+}
+
 _large_prefetch_queue_rows() {
     local android_avd_root="$HOME/.android/avd"
     [[ "${ANDROID_AVD_HOME:-}" == /* ]] && android_avd_root="$ANDROID_AVD_HOME"
@@ -3619,7 +3840,6 @@ _large_prefetch_queue_rows() {
         "$HOME/.ivy2/cache" \
         "$HOME/.nuget/packages" \
         "$deno_module_cache" \
-        "$HOME/Library/pnpm/store" \
         "$HOME/.conda/pkgs" \
         "$HOME/anaconda3/pkgs" \
         "$HOME/.gradle/caches" \
@@ -3631,6 +3851,7 @@ _large_prefetch_queue_rows() {
         [[ -d "$path" && ! -L "$path" ]] || continue
         printf '%s\n' "$path"
     done
+    _mole_pnpm_review_paths
 }
 
 # Measure the queued rows before the report runs, at most four at a time,
@@ -3970,6 +4191,30 @@ _check_large_file_candidates_body() {
         }
     }
 
+    # One row for the JetBrains folders in $2 that $3 lists (folders no
+    # installed IDE names), sized together and listed by name. A folder whose
+    # size cannot be read is left out of both. Returns nonzero only for a signal.
+    _report_large_unused_jetbrains_dirs() {
+        local label="$1" caches="$2" lister="$3" listing="" list_rc=0
+        listing=$("$lister" "$caches") || list_rc=$?
+        mole_rc_signal "$list_rc" && return "$list_rc"
+        [[ $list_rc -eq 0 && -n "$listing" ]] || return 0
+        local name size_kb="" size_rc=0 total_kb=0
+        local -a names=()
+        while IFS= read -r name; do
+            [[ -n "$name" ]] || continue
+            size_rc=0
+            size_kb=$(_large_candidate_size_kb "$caches/$name") || size_rc=$?
+            [[ $size_rc -lt 128 ]] || return "$size_rc"
+            [[ $size_rc -eq 0 ]] || continue
+            total_kb=$((total_kb + size_kb))
+            names+=("$name")
+        done <<< "$listing"
+        [[ ${#names[@]} -gt 0 && $total_kb -ge $threshold_kb ]] || return 0
+        _report_large_review_row "$label" \
+            "$(bytes_to_human "$((total_kb * 1024))")" "$caches" "$(mole_join_names "${names[@]}")"
+    }
+
     # The du probes below (Mail, backups, package stores) take seconds in
     # total; keep loading feedback on screen between rows.
     start_section_spinner "Scanning large files..."
@@ -4111,7 +4356,10 @@ _check_large_file_candidates_body() {
     if deno_module_cache=$(mole_deno_cache_root 2> /dev/null); then
         _report_large_or_stop "Deno module cache" "$deno_module_cache" || return $?
     fi
-    _report_large_or_stop "pnpm store" "$HOME/Library/pnpm/store" "" stores || return $?
+    local pnpm_store
+    while IFS= read -r pnpm_store; do
+        _report_large_or_stop "pnpm store" "$pnpm_store" "" stores || return $?
+    done < <(_mole_pnpm_review_paths)
     _report_large_or_stop "Conda packages" "$HOME/.conda/pkgs" || return $?
     _report_large_or_stop "Anaconda packages" "$HOME/anaconda3/pkgs" || return $?
     # ~/.gradle/caches holds modules-2, the dependency store builds resolve
@@ -4197,12 +4445,29 @@ _check_large_file_candidates_body() {
         _report_large_or_stop "JetBrains old version data" "$jetbrains_support/$jb_stale" || return $?
     done < <(jetbrains_stale_version_dirs "$jetbrains_support")
 
+    # Cache folders no installed IDE uses add up across IDEs and versions, so
+    # they share one row. The default whitelist keeps every JetBrains cache
+    # out of cleanup, since a live IDE re-indexes without it; this row only
+    # names the ones nothing reads. Unknown installed IDEs show no row.
+    # The plugin folders of IDEs from 2019 and earlier get the same row: only
+    # a review, since an IDE Mole cannot find may still use its folder.
+    local jb_unused_rc=0
+    _report_large_unused_jetbrains_dirs "Unused JetBrains caches" \
+        "$HOME/Library/Caches/JetBrains" jetbrains_unused_cache_dirs || jb_unused_rc=$?
+    [[ $jb_unused_rc -ne 0 ]] || _report_large_unused_jetbrains_dirs "Old JetBrains plugins" \
+        "$HOME/Library/Application Support" jetbrains_legacy_plugin_dirs || jb_unused_rc=$?
+    if [[ $jb_unused_rc -ne 0 ]]; then
+        _mole_record_clean_cancellation "$jb_unused_rc"
+        stop_section_spinner
+        return "$jb_unused_rc"
+    fi
+
     _large_prefetch_worktree_wait
     report_agent_worktree_candidates "$_lp_worktree_listing"
 
     stop_section_spinner
 
-    unset -f _large_candidate_size_kb _large_dir_newest_date _report_large_review_dir _report_large_review_row _report_large_or_stop
+    unset -f _report_large_unused_jetbrains_dirs _large_candidate_size_kb _large_dir_newest_date _report_large_review_dir _report_large_review_row _report_large_or_stop
 
     # Only mark activity when something was reported so an empty section can
     # collapse instead of printing a reassurance row.

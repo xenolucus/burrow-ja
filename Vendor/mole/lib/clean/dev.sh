@@ -48,6 +48,37 @@ _owner_cache_size_kb() {
     echo "$size_kb"
 }
 
+# Seconds an owner command may take to reset a cache it just measured. A reset
+# unlinks every file, so the time it needs grows with the cache: on an Intel Mac
+# (macOS 12.7.6) `go clean -modcache` took 31.1s for 2.86GB in 96,649 files,
+# right after a size walk like the one this row runs first, while the flat 20s
+# budget stopped a user's 2.3GB module cache about halfway on every run. The
+# budget allows 30MB/s, under a third of that measured rate, bounded between
+# MOLE_TIMEOUT_PKG_CLEANUP_SEC and 300s so a very large or wedged cache still
+# cannot hang unbounded; an unmeasured size ($1 empty) keeps that flat budget.
+_owner_clean_budget_sec() {
+    local size_kb="${1:-}"
+    local floor="$MOLE_TIMEOUT_PKG_CLEANUP_SEC"
+    local min_kb_per_sec=30720
+    local max_sec=300
+    if [[ ! "$size_kb" =~ ^[0-9]+$ ]]; then
+        printf '%s\n' "$floor"
+        return 0
+    fi
+    local scaled=$(((size_kb + min_kb_per_sec - 1) / min_kb_per_sec))
+    if [[ $scaled -gt $max_sec ]]; then
+        scaled=$max_sec
+    fi
+    # The floor may be fractional when overridden; compare whole seconds.
+    local floor_whole="${floor%%.*}"
+    [[ "$floor_whole" =~ ^[0-9]+$ ]] || floor_whole=0
+    if [[ $scaled -gt $((10#$floor_whole)) ]]; then
+        printf '%s\n' "$scaled"
+    else
+        printf '%s\n' "$floor"
+    fi
+}
+
 clean_tool_cache() {
     local description="$1"
     local cache_path="$2"
@@ -157,23 +188,37 @@ clean_tool_cache() {
 }
 
 clean_corepack_cache() {
-    local corepack_home="${COREPACK_HOME:-$HOME/.cache/node/corepack}"
-    [[ -n "$corepack_home" && "$corepack_home" == /* ]] || return 0
-    case "$corepack_home" in
-        / | "$HOME" | "$HOME/" | "$HOME/Library" | "$HOME/Library/")
-            debug_log "Skipping unsafe Corepack cache path: $corepack_home"
+    local default_corepack_home="$HOME/.cache/node/corepack"
+    local corepack_home="$default_corepack_home"
+    local is_custom_home=false
+    if [[ -n "${COREPACK_HOME:-}" ]]; then
+        if ! corepack_home=$(_mole_validate_custom_tool_root "$COREPACK_HOME"); then
+            debug_log "Skipping unsafe Corepack cache path: $COREPACK_HOME"
             return 0
-            ;;
-    esac
+        fi
+        local default_norm=""
+        default_norm=$(_mole_normalize_deletion_policy_path "$default_corepack_home")
+        if [[ "$corepack_home" != "$default_norm" ]]; then
+            is_custom_home=true
+        fi
+    fi
     # COREPACK_ENABLE_DOWNLOAD_PROMPT=0 mirrors the pnpm path above: without it
     # corepack can stop on an interactive "download? [Y/n]" prompt. Because the
     # call is wrapped with stdout/stderr to /dev/null, that prompt is invisible
     # and the command looks frozen until the timeout fires (seen on a Node setup
     # where corepack is installed; machines without corepack take the else
     # branch and never hit this).
-    if command -v corepack > /dev/null 2>&1 && COREPACK_ENABLE_DOWNLOAD_PROMPT=0 run_with_timeout "$MOLE_TIMEOUT_QUICK_DETECT_SEC" corepack --version > /dev/null 2>&1; then
-        COREPACK_ENABLE_DOWNLOAD_PROMPT=0 clean_tool_cache "Corepack cache" "$corepack_home" run_with_timeout "$MOLE_TIMEOUT_PKG_CLEANUP_SEC" corepack cache clean || return $?
+    if command -v corepack > /dev/null 2>&1 && COREPACK_ENABLE_NETWORK=0 COREPACK_ENABLE_DOWNLOAD_PROMPT=0 run_with_timeout "$MOLE_TIMEOUT_QUICK_DETECT_SEC" corepack --version > /dev/null 2>&1; then
+        COREPACK_ENABLE_NETWORK=0 COREPACK_ENABLE_DOWNLOAD_PROMPT=0 clean_tool_cache "Corepack cache" "$corepack_home" run_with_timeout "$MOLE_TIMEOUT_PKG_CLEANUP_SEC" corepack cache clean || return $?
     else
+        # Without the corepack binary, only wipe a relocated COREPACK_HOME when
+        # it carries structural proof that Corepack owns that directory.
+        if [[ "$is_custom_home" == "true" ]]; then
+            if [[ ! -d "$corepack_home/v1" && ! -f "$corepack_home/lastKnownGood.json" ]]; then
+                debug_log "Skipping unverified custom Corepack cache path: $corepack_home"
+                return 0
+            fi
+        fi
         safe_clean "$corepack_home"/* "Corepack cache"
     fi
 }
@@ -377,6 +422,27 @@ clean_github_cli_cache() {
     return 0
 }
 
+# Print each entry of a JSON array of package cache roots (conda's pkgs_dirs,
+# micromamba's "package cache"), one per line. Fail when the key is missing,
+# is not an array, is empty, or holds anything but an absolute one-line path,
+# so a partial answer never authorizes an owner command that cleans them all.
+_owner_json_path_list() {
+    local json="$1" key="$2" count="" entry="" i=0
+    count=$(printf '%s' "$json" | /usr/bin/plutil -extract "$key" raw -expect array -o - - 2> /dev/null) || return 1
+    [[ "$count" =~ ^[0-9]+$ && "$count" -gt 0 ]] || return 1
+    for ((i = 0; i < count; i++)); do
+        # Retain trailing newlines so malformed paths cannot become valid.
+        entry=$(
+            printf '%s' "$json" | /usr/bin/plutil -extract "$key.$i" raw -expect string -o - - 2> /dev/null || exit $?
+            printf '\001'
+        ) || return 1
+        entry="${entry%$'\001'}"
+        entry="${entry%$'\n'}"
+        [[ "$entry" == /* && "$entry" != *$'\n'* ]] || return 1
+        printf '%s\n' "$entry"
+    done
+}
+
 conda_cache_whitelisted() {
     local root
     for root in "$@"; do
@@ -409,24 +475,15 @@ clean_conda_metadata_caches() {
     if command -v conda > /dev/null 2>&1 && run_with_timeout "$MOLE_TIMEOUT_QUICK_DETECT_SEC" conda --version > /dev/null 2>&1; then
         # Conda also cleans custom pkgs_dirs. Validate the complete owner
         # snapshot before authorizing a command that can touch all of them.
-        local conda_info="" info_rc=0 root_count="" root="" i=0
+        local conda_info="" info_rc=0 roots_text="" root=""
         conda_info=$(run_with_timeout "$MOLE_TIMEOUT_QUICK_DETECT_SEC" conda info --json 2> /dev/null) || info_rc=$?
         mole_rc_signal "$info_rc" && return "$info_rc"
         [[ $info_rc -eq 0 ]] || return 0
-        root_count=$(printf '%s' "$conda_info" | /usr/bin/plutil -extract pkgs_dirs raw -expect array -o - - 2> /dev/null) || return 0
-        [[ "$root_count" =~ ^[0-9]+$ && "$root_count" -gt 0 ]] || return 0
+        roots_text=$(_owner_json_path_list "$conda_info" pkgs_dirs) || return 0
         conda_pkg_roots=()
-        for ((i = 0; i < root_count; i++)); do
-            # Retain trailing newlines so malformed paths cannot become valid.
-            root=$(
-                printf '%s' "$conda_info" | /usr/bin/plutil -extract "pkgs_dirs.$i" raw -expect string -o - - 2> /dev/null || exit $?
-                printf '\001'
-            ) || return 0
-            root="${root%$'\001'}"
-            root="${root%$'\n'}"
-            [[ "$root" == /* && "$root" != *$'\n'* ]] || return 0
+        while IFS= read -r root; do
             conda_pkg_roots+=("$root")
-        done
+        done <<< "$roots_text"
         conda_cache_whitelisted "${conda_pkg_roots[@]}" && return 0
         for root in "${conda_pkg_roots[@]}"; do
             local root_rc=0
@@ -444,6 +501,100 @@ clean_conda_metadata_caches() {
         [[ -d "$root" ]] || continue
         debug_log "Conda package cache present but conda is unavailable, leaving for manual review: $root"
     done
+}
+
+micromamba_process_state() {
+    # mamba 2 is the same libmamba program under another name.
+    mole_pgrep_any -x micromamba -x mamba
+}
+
+# Mole runs outside the shell that set micromamba up, which defines a shell
+# function rather than a PATH entry. `micromamba shell init` exports MAMBA_EXE,
+# Homebrew puts the binary on PATH, the install script (micro.mamba.pm) puts it
+# in ~/.local/bin, which a stock macOS PATH lacks, and a ~/micromamba root
+# prefix (that script's default) can carry its own copy in bin. Only an absolute path to an executable file counts.
+_micromamba_binary() {
+    local on_path="" candidate
+    on_path=$(command -v micromamba 2> /dev/null) || on_path=""
+    for candidate in "${MAMBA_EXE:-}" "$on_path" \
+        "$HOME/.local/bin/micromamba" "$HOME/micromamba/bin/micromamba"; do
+        [[ "$candidate" == /* && -f "$candidate" && -x "$candidate" ]] || continue
+        printf '%s\n' "$candidate"
+        return 0
+    done
+    return 1
+}
+
+# Rebind the owner check at the command boundary, after root validation.
+# `--yes` answers the only prompt; stdin is closed so nothing can wait on it.
+_micromamba_clean_guarded() {
+    local _MOLE_CLEAN_GUARD_REASON=""
+    mole_clean_process_guard micromamba_process_state "micromamba started" || return 1
+    "$@" < /dev/null
+}
+
+# micromamba keeps its own package caches (on 2.9, the root prefix's pkgs such
+# as ~/micromamba/pkgs or ~/.local/share/mamba/pkgs, plus ~/.mamba/pkgs), which
+# the conda row never sees. As for conda, only the download index and the package archives
+# go: an environment links the extracted package, never the archive. Unused
+# extracted packages (`--packages`) stay, because what counts as unused depends
+# on every environment being registered where micromamba looks.
+clean_micromamba_caches() {
+    local micromamba_bin=""
+    micromamba_bin=$(_micromamba_binary) || return 0
+
+    # `micromamba clean` acts on every package cache it is configured with, so
+    # validate the complete owner snapshot before authorizing it, as for conda.
+    local info="" info_rc=0 roots_text="" root=""
+    info=$(run_with_timeout "$MOLE_TIMEOUT_QUICK_DETECT_SEC" "$micromamba_bin" info --json < /dev/null 2> /dev/null) || info_rc=$?
+    mole_rc_signal "$info_rc" && return "$info_rc"
+    [[ $info_rc -eq 0 ]] || return 0
+    roots_text=$(_owner_json_path_list "$info" "package cache") || return 0
+    local -a pkg_roots=()
+    while IFS= read -r root; do
+        pkg_roots+=("$root")
+    done <<< "$roots_text"
+
+    # `micromamba clean` creates every cache folder it lists, so a Mac where
+    # micromamba never downloaded a package gets no folders from Mole.
+    local first_present=""
+    for root in "${pkg_roots[@]}"; do
+        if [[ -d "$root" ]]; then
+            first_present="$root"
+            break
+        fi
+    done
+    [[ -n "$first_present" ]] || return 0
+
+    # One protected cache keeps them all, since the command cleans every one.
+    local description="micromamba index/tarball caches"
+    for root in "${pkg_roots[@]}"; do
+        conda_cache_whitelisted "$root" || continue
+        if [[ "$DRY_RUN" == "true" ]]; then
+            echo -e "  ${YELLOW}${ICON_DRY_RUN}${NC} $description · would skip (whitelist)"
+        else
+            echo -e "  ${GREEN}${ICON_SUCCESS}${NC} $description · skipped (whitelist)"
+        fi
+        note_activity
+        log_operation "${MOLE_CURRENT_COMMAND:-clean}" "SKIPPED" "$root" "whitelist"
+        return 0
+    done
+    for root in "${pkg_roots[@]}"; do
+        local root_rc=0
+        owner_cache_root_is_safe "$root" || root_rc=$?
+        mole_rc_signal "$root_rc" && return "$root_rc"
+        [[ $root_rc -eq 0 ]] || return 0
+    done
+
+    local _MOLE_CLEAN_GUARD_REASON=""
+    if ! mole_clean_process_guard micromamba_process_state "micromamba started"; then
+        mole_report_guard_stop "$description" mole_defer_cleanup_family "micromamba"
+        return 0
+    fi
+    clean_tool_cache "$description" "$first_present" \
+        _micromamba_clean_guarded run_with_timeout "$MOLE_TIMEOUT_DISK_VERIFY_SEC" \
+        "$micromamba_bin" clean --yes --index-cache --tarballs || return $?
+    return 0
 }
 
 gradle_daemon_running() {
@@ -533,12 +684,15 @@ list_installed_pnpm_binaries() {
     fi
 }
 
+_MOLE_PNPM_STORE_PATHS=()
+
 # Prune every distinct pnpm store generation reachable through an already
 # installed matching pnpm binary. Owner command only (plain `store prune`,
 # no --force, no raw directory delete). Dedupes by store path so two
 # binaries that resolve to the same generation run once (issue #1370).
 # shellcheck disable=SC2329
 clean_pnpm_stores() {
+    _MOLE_PNPM_STORE_PATHS=()
     local pnpm_default_store="$HOME/Library/pnpm/store"
 
     if pnpm_process_blocks_prune; then
@@ -564,17 +718,17 @@ clean_pnpm_stores() {
 
     local -a seen_stores=()
     local pruned_any=false
-    local pnpm_bin store_path store_seen store_entry
+    local pnpm_bin store_path store_identity
     for pnpm_bin in "${pnpm_bins[@]}"; do
-        # Usable binary only; never prompt Corepack to download another major.
-        if ! COREPACK_ENABLE_DOWNLOAD_PROMPT=0 run_with_timeout \
+        # Corepack may download without prompting. Allow installed versions only.
+        if ! COREPACK_ENABLE_NETWORK=0 COREPACK_ENABLE_DOWNLOAD_PROMPT=0 run_with_timeout \
             "$MOLE_TIMEOUT_QUICK_DETECT_SEC" "$pnpm_bin" --version > /dev/null 2>&1; then
             debug_log "Skipping unusable pnpm binary: $pnpm_bin"
             continue
         fi
 
         start_section_spinner "Checking pnpm store path..."
-        store_path=$(COREPACK_ENABLE_DOWNLOAD_PROMPT=0 run_with_timeout \
+        store_path=$(COREPACK_ENABLE_NETWORK=0 COREPACK_ENABLE_DOWNLOAD_PROMPT=0 run_with_timeout \
             "$MOLE_TIMEOUT_QUICK_DETECT_SEC" "$pnpm_bin" store path 2> /dev/null) || store_path=""
         stop_section_spinner
 
@@ -584,22 +738,15 @@ clean_pnpm_stores() {
         fi
         store_path="${store_path%/}"
 
-        store_seen=false
-        for store_entry in "${seen_stores[@]+"${seen_stores[@]}"}"; do
-            if [[ "$store_entry" == "$store_path" ]]; then
-                store_seen=true
-                break
-            fi
-        done
-        if [[ "$store_seen" == "true" ]]; then
+        store_identity=$(mole_path_identity "$store_path")
+        if [[ ${#seen_stores[@]} -gt 0 ]] && mole_identity_in_list "$store_identity" "${seen_stores[@]}"; then
             debug_log "pnpm store already scheduled: $store_path"
             continue
         fi
-        seen_stores+=("$store_path")
+        seen_stores+=("$store_identity")
+        _MOLE_PNPM_STORE_PATHS+=("$store_path")
 
-        COREPACK_ENABLE_DOWNLOAD_PROMPT=0 clean_tool_cache "pnpm cache" "$store_path" \
-            run_with_timeout "$MOLE_TIMEOUT_PKG_CLEANUP_SEC" \
-            env COREPACK_ENABLE_DOWNLOAD_PROMPT=0 "$pnpm_bin" store prune || return $?
+        COREPACK_ENABLE_NETWORK=0 COREPACK_ENABLE_DOWNLOAD_PROMPT=0 clean_tool_cache "pnpm cache" "$store_path" run_with_timeout "$MOLE_TIMEOUT_PKG_CLEANUP_SEC" env COREPACK_ENABLE_NETWORK=0 COREPACK_ENABLE_DOWNLOAD_PROMPT=0 "$pnpm_bin" store prune || return $?
         pruned_any=true
     done
 
@@ -609,11 +756,28 @@ clean_pnpm_stores() {
 }
 
 # npm/pnpm/yarn/bun caches.
+# bun 1.4 runs `bun pm` only inside a project: from a folder with no
+# package.json at or above it, `bun pm cache` and `bun pm cache rm` exit 1 with
+# "No package.json was found" and touch nothing, so a mo clean started from
+# HOME skipped a 577MB cache without a word. Both run from one Mole-owned
+# folder that holds only an empty package.json, which bun leaves as it is. That
+# also keeps a bunfig.toml in the folder mo clean started from out of the root
+# the two agree on; BUN_INSTALL_CACHE_DIR and the global bunfig still apply.
+# `bun --cwd` is no way around it, since bun then looks for a script named pm.
+_bun_pm_project_dir() {
+    local dir
+    dir=$(create_temp_dir) || return 1
+    printf '{}\n' > "$dir/package.json" || return 1
+    printf '%s\n' "$dir"
+}
+
 # Rebind the owner check at the command boundary, after root validation.
 _bun_pm_cache_rm() {
+    local project_dir="$1"
+    shift
     local _MOLE_CLEAN_GUARD_REASON=""
     mole_clean_process_guard bun_process_state "bun started" || return 1
-    "$@"
+    (cd "$project_dir" && "$@")
 }
 
 clean_bun_cache() {
@@ -623,9 +787,10 @@ clean_bun_cache() {
         return $?
     fi
 
-    local bun_cache_path="" cache_rc=0
+    local bun_cache_path="" cache_rc=0 bun_project_dir=""
+    bun_project_dir=$(_bun_pm_project_dir) || return 0
     if [[ -t 1 ]]; then start_section_spinner "Checking bun cache path..."; fi
-    bun_cache_path=$(run_with_timeout "$MOLE_TIMEOUT_QUICK_DETECT_SEC" bun pm cache 2> /dev/null) || cache_rc=$?
+    bun_cache_path=$(cd "$bun_project_dir" && run_with_timeout "$MOLE_TIMEOUT_QUICK_DETECT_SEC" bun pm cache 2> /dev/null) || cache_rc=$?
     if [[ -t 1 ]]; then stop_section_spinner; fi
     mole_rc_signal "$cache_rc" && return "$cache_rc"
     # `bun pm cache rm` clears bun's configured root. A failed lookup is not
@@ -641,7 +806,7 @@ clean_bun_cache() {
         mole_report_guard_stop "bun cache" mole_defer_cleanup_family "bun"
     else
         clean_tool_cache "bun cache" "$bun_cache_path" \
-            _bun_pm_cache_rm run_with_timeout "$MOLE_TIMEOUT_PKG_LIST_SEC" bun pm cache rm || return $?
+            _bun_pm_cache_rm "$bun_project_dir" run_with_timeout "$MOLE_TIMEOUT_PKG_LIST_SEC" bun pm cache rm || return $?
     fi
 
     local bun_cache_physical="$bun_cache_path" bun_default_physical="$bun_default_cache"
@@ -670,11 +835,11 @@ clean_dev_npm() {
         stop_section_spinner
         mole_rc_signal "$npm_cache_rc" && return "$npm_cache_rc"
 
-        if [[ $npm_cache_rc -eq 0 && "$npm_cache_path" == /* && "$npm_cache_path" != *$'\n'* ]]; then
+        if [[ $npm_cache_rc -eq 0 ]] && npm_cache_path=$(_mole_validate_custom_tool_root "$npm_cache_path"); then
             clean_tool_cache "npm cache" "$npm_cache_path" run_with_timeout "$MOLE_TIMEOUT_PKG_CLEANUP_SEC" npm cache clean --force || return $?
         else
             # Known default residuals below retain their own safe-clean guards;
-            # do not run an owner command against an unresolved configured root.
+            # do not run an owner command against an unresolved or unsafe root.
             npm_cache_path="$npm_default_cache"
         fi
     fi
@@ -967,6 +1132,10 @@ clean_dev_python() {
     # downloads, both of which Poetry refetches, while virtualenvs stays.
     safe_clean ~/Library/Caches/pypoetry/artifacts/* "Poetry artifacts cache"
     safe_clean ~/Library/Caches/pypoetry/cache/* "Poetry package cache"
+    # PDM's installed packages and project plugins are whitelisted the same
+    # way, so name the caches `pdm cache clear` empties.
+    safe_clean ~/Library/Caches/pdm/hashes/* ~/Library/Caches/pdm/http/* \
+        ~/Library/Caches/pdm/wheels/* ~/Library/Caches/pdm/metadata/* "PDM cache"
     clean_uv_cache || return $?
     safe_clean ~/.cache/ruff/* "Ruff cache"
     safe_clean ~/.cache/mypy/* "MyPy cache"
@@ -978,7 +1147,8 @@ clean_dev_python() {
     # blanket caches: Hugging Face's own prune warns that interruption can
     # corrupt its cache, while the other roots mix reusable payloads with run
     # state. Keep all four off the automatic delete path.
-    clean_conda_metadata_caches
+    clean_conda_metadata_caches || return $?
+    clean_micromamba_caches
 }
 
 go_cache_process_state() {
@@ -1034,6 +1204,7 @@ _run_go_cache_clean_bound() {
     local cache_kind="$9"
     local clean_flag="${10}"
     local owner_dry_run="${11}"
+    local clean_budget="${12:-$MOLE_TIMEOUT_PKG_CLEANUP_SEC}"
 
     _MOLE_GO_CACHE_BOUND_REASON=""
 
@@ -1069,12 +1240,17 @@ _run_go_cache_clean_bound() {
     # it: a `-modcache` or `-fuzzcache` exported or saved with `go env -w` would
     # empty a cache whose root was never checked above, and an empty value does
     # not override the saved one.
-    local -a command_args=(env GOFLAGS=-modcacherw "$cache_kind=$physical_root" go clean)
+    #
+    # GOTOOLCHAIN=local keeps cleanup on the Go that is already installed: a
+    # `toolchain` line in the caller's go.mod or a user setting must not start a
+    # download, and a local Go older than that line skips this row instead of
+    # fetching another toolchain.
+    local -a command_args=(env GOFLAGS=-modcacherw GOTOOLCHAIN=local "$cache_kind=$physical_root" go clean)
     if [[ "$owner_dry_run" == "true" ]]; then
         command_args+=(-n)
     fi
     command_args+=("$clean_flag")
-    run_with_timeout "$MOLE_TIMEOUT_PKG_CLEANUP_SEC" "${command_args[@]}" > /dev/null 2>&1
+    run_with_timeout "$clean_budget" "${command_args[@]}" > /dev/null 2>&1
 }
 
 clean_go_cache_root() {
@@ -1156,11 +1332,14 @@ clean_go_cache_root() {
         fi
         [[ $size_rc -eq 0 ]] || size_before_kb=""
     fi
+    # A dry run's `go clean -n` deletes nothing and keeps the flat budget.
+    local clean_budget=""
+    clean_budget=$(_owner_clean_budget_sec "$size_before_kb")
     _run_go_cache_clean_bound \
         "$cache_root" "$physical_root" \
         "$lexical_parent" "$lexical_parent_id" "$lexical_target_id" \
         "$physical_parent" "$physical_parent_id" "$physical_target_id" \
-        "$cache_kind" "$clean_flag" "$DRY_RUN" || command_status=$?
+        "$cache_kind" "$clean_flag" "$DRY_RUN" "$clean_budget" || command_status=$?
     # Record the completed cleanup before measuring the remaining cache.
     if [[ "$DRY_RUN" != "true" && $command_status -eq 0 ]]; then
         log_operation "${MOLE_CURRENT_COMMAND:-clean}" "REMOVED" "$cache_root" "owner command: $display_name"
@@ -1202,7 +1381,7 @@ clean_go_cache_root() {
         # Go may already have removed part of the root, so say it stopped.
         echo -e "  ${GRAY}${ICON_WARNING}${NC} ${display_name} · stopped (timed out)"
         note_activity
-        log_warning_to_file "$display_name timed out after ${MOLE_TIMEOUT_PKG_CLEANUP_SEC}s and was skipped: go clean $clean_flag $physical_root"
+        log_warning_to_file "$display_name timed out after ${clean_budget}s and was skipped: go clean $clean_flag $physical_root"
         return 0
     fi
     if mole_rc_signal "$command_status"; then
@@ -1261,8 +1440,10 @@ clean_dev_go() {
 }
 
 get_mise_cache_path() {
-    if [[ -n "${MISE_CACHE_DIR:-}" && "${MISE_CACHE_DIR}" == /* ]]; then
-        echo "$MISE_CACHE_DIR"
+    if [[ -n "${MISE_CACHE_DIR:-}" ]]; then
+        local validated=""
+        validated=$(_mole_validate_custom_tool_root "$MISE_CACHE_DIR") || return 1
+        printf '%s\n' "$validated"
         return 0
     fi
 
@@ -1270,8 +1451,9 @@ get_mise_cache_path() {
         local mise_cache_path mise_cache_rc=0
         mise_cache_path=$(run_with_timeout "$MOLE_TIMEOUT_QUICK_DETECT_SEC" mise cache path 2> /dev/null) || mise_cache_rc=$?
         [[ $mise_cache_rc -eq 0 ]] || return "$mise_cache_rc"
-        [[ "$mise_cache_path" == /* && "$mise_cache_path" != *$'\n'* ]] || return 1
-        echo "$mise_cache_path"
+        local validated=""
+        validated=$(_mole_validate_custom_tool_root "$mise_cache_path") || return 1
+        printf '%s\n' "$validated"
         return 0
     fi
 
@@ -1301,23 +1483,116 @@ clean_dev_mise() {
 
     safe_clean "$mise_cache_path"/* "mise cache"
 }
+
+# Validate an environment- or tool-supplied cache/home root before using it.
+# Prints the normalized path and returns 0 when safe; returns 1 on relative
+# paths, traversal, control characters, symlinks, system roots, HOME itself,
+# or known user top-level folders (including APFS case and physical aliases).
+_mole_validate_custom_tool_root() {
+    local raw="${1:-}"
+    [[ -n "$raw" && "$raw" == /* ]] || return 1
+    case "$raw" in
+        *'/../'* | */.. | .. | *$'\n'* | *$'\r'*) return 1 ;;
+    esac
+    [[ ! "$raw" =~ [[:cntrl:]] ]] || return 1
+
+    local candidate="$raw"
+    if declare -F _mole_normalize_deletion_policy_path > /dev/null 2>&1; then
+        candidate=$(_mole_normalize_deletion_policy_path "$candidate")
+    else
+        local _slash="/" _double_slash="//"
+        while [[ "$candidate" == *"$_double_slash"* ]]; do
+            candidate="${candidate//$_double_slash/$_slash}"
+        done
+        while [[ "$candidate" == *"/./"* ]]; do
+            candidate="${candidate//\/\.\//$_slash}"
+        done
+        while [[ "$candidate" == */. ]]; do
+            candidate="${candidate%/.}"
+            [[ -n "$candidate" ]] || candidate="/"
+        done
+        candidate="${candidate%/}"
+    fi
+    [[ -n "$candidate" && "$candidate" == /* ]] || return 1
+    # Reject dangling symlinks (a link to an existing safe cache directory is
+    # still checked by its physical target below and by owner_cache_root_is_safe).
+    if [[ -L "$candidate" && ! -d "$candidate" ]]; then
+        return 1
+    fi
+
+    local -a forms=("$candidate")
+    if [[ -d "$candidate" ]]; then
+        local phys_candidate=""
+        phys_candidate=$(cd -P "$candidate" 2> /dev/null && pwd -P) || return 1
+        [[ -n "$phys_candidate" ]] || return 1
+        forms+=("${phys_candidate%/}")
+    fi
+
+    local lower_home="" lower_phys_home=""
+    _mole_lower_home lower_home
+    if [[ -d "$HOME" ]]; then
+        local phys_home=""
+        phys_home=$(cd -P "$HOME" 2> /dev/null && pwd -P) || phys_home=""
+        [[ -n "$phys_home" ]] && mole_ascii_lowercase lower_phys_home "${phys_home%/}"
+    fi
+
+    local form lower_candidate home_root
+    for form in "${forms[@]}"; do
+        lower_candidate=""
+        mole_ascii_lowercase lower_candidate "$form"
+        case "$lower_candidate" in
+            "" | / | /system | /system/* | /library | /applications | /users | /volumes | \
+                /tmp | /private/tmp | /var | /private/var | /etc | /etc/* | \
+                /private/etc | /private/etc/* | /usr | /bin | /sbin | /opt)
+                return 1
+                ;;
+        esac
+        for home_root in "$lower_home" "$lower_phys_home"; do
+            [[ -n "$home_root" ]] || continue
+            case "$lower_candidate" in
+                "$home_root" | "$home_root"/desktop | "$home_root"/documents | \
+                    "$home_root"/downloads | "$home_root"/library | \
+                    "$home_root"/applications | "$home_root"/pictures | \
+                    "$home_root"/movies | "$home_root"/music | "$home_root"/public | \
+                    "$home_root"/.ssh | "$home_root"/.ssh/* | \
+                    "$home_root"/.gnupg | "$home_root"/.gnupg/* | \
+                    "$home_root"/.aws | "$home_root"/.aws/* | \
+                    "$home_root"/.config | "$home_root"/.local | \
+                    "$home_root"/.local/share | "$home_root"/.local/state | \
+                    "$home_root"/.local/bin | "$home_root"/.cache | \
+                    "$home_root"/.claude | "$home_root"/.codex)
+                    return 1
+                    ;;
+            esac
+            # A direct child of ~/Library (Application Support, Caches,
+            # Containers, Preferences...) is shared by every app, never one
+            # tool's own cache or home.
+            case "$lower_candidate" in
+                "$home_root"/library/?*)
+                    [[ "${lower_candidate#"$home_root"/library/}" == */* ]] || return 1
+                    ;;
+            esac
+        done
+    done
+
+    printf '%s\n' "$candidate"
+    return 0
+}
+
 # Resolve a tool home from an optional env value plus default.
-# Only absolute paths without ".." / control characters are accepted from
-# env; anything else falls back to the default so a poisoned CARGO_HOME
-# cannot redirect cleanup (issue #1378, mise-relocated cargo/rustup).
+# Only absolute paths without ".." / control characters and not naming root,
+# HOME, known user top-level folders or system roots are accepted from env;
+# anything else falls back to the default so a poisoned CARGO_HOME/RUSTUP_HOME
+# cannot redirect cleanup into ~/Downloads or user folders (issue #1378).
 # shellcheck disable=SC2329
 resolve_tool_home() {
     local env_value="${1:-}"
     local default_home="$2"
+    local validated=""
 
-    if [[ -n "$env_value" && "$env_value" == /* ]]; then
-        case "$env_value" in
-            *'/../'* | */.. | .. | *$'\n'* | *$'\r'*) ;;
-            *)
-                printf '%s\n' "${env_value%/}"
-                return 0
-                ;;
-        esac
+    if validated=$(_mole_validate_custom_tool_root "$env_value"); then
+        printf '%s\n' "$validated"
+        return 0
     fi
     printf '%s\n' "${default_home%/}"
 }
@@ -1331,6 +1606,51 @@ rust_build_process_state() {
         -x rustdoc \
         -x clippy-driver \
         -x cargo-nextest
+}
+
+# rustup writes to $RUSTUP_HOME/downloads while installing/updating toolchains.
+# The first install runs as rustup-init, and cargo, rustc and the other proxies
+# install a toolchain a rust-toolchain.toml names before exec'ing it, so each
+# of those names counts as a writer. Returns tri-state: 0 active, 1 idle,
+# 2 unknown.
+rustup_process_state() {
+    mole_pgrep_any \
+        -x rustup \
+        -x rustup-init \
+        -x cargo \
+        -x rustc \
+        -x rustdoc \
+        -x rustfmt \
+        -x cargo-clippy \
+        -x clippy-driver
+}
+
+rustup_downloads_cleanup_state() {
+    local process_state=0
+    rustup_process_state || process_state=$?
+    [[ $process_state -eq 1 ]] || return "$process_state"
+
+    local physical_now
+    physical_now=$(rust_cache_root_physical_path \
+        "$_MOLE_RUST_CARGO_HOME" "$_MOLE_RUST_CACHE_ROOT") || return 2
+    [[ "$physical_now" == "$_MOLE_RUST_CACHE_PHYSICAL" ]] || return 2
+
+    local guarded_path="${_MOLE_DEV_GUARDED_PATH:-}"
+    if [[ -n "$guarded_path" ]]; then
+        _mole_snapshot_path_identity "$guarded_path" || return 2
+        [[ "$_MOLE_PATH_SNAPSHOT_PARENT" == "$physical_now" ]] || return 2
+
+        local physical_after
+        physical_after=$(rust_cache_root_physical_path \
+            "$_MOLE_RUST_CARGO_HOME" "$_MOLE_RUST_CACHE_ROOT") || return 2
+        [[ "$physical_after" == "$physical_now" ]] || return 2
+
+        _MOLE_SAFE_CLEAN_BOUND_PATH="$guarded_path"
+        _MOLE_SAFE_CLEAN_EXPECTED_PARENT="$_MOLE_PATH_SNAPSHOT_PARENT"
+        _MOLE_SAFE_CLEAN_EXPECTED_PARENT_ID="$_MOLE_PATH_SNAPSHOT_PARENT_ID"
+        _MOLE_SAFE_CLEAN_EXPECTED_TARGET_ID="$_MOLE_PATH_SNAPSHOT_TARGET_ID"
+    fi
+    return 1
 }
 
 # Resolve a Cargo cache root and prove it remains physically contained by the
@@ -1472,11 +1792,17 @@ _instruments_running() {
 # age-aware garbage collection for registry sources and git dependencies, so
 # Mole does not race that store with a second whole-tree policy.
 clean_dev_rust() {
+    local default_cargo_home="${HOME%/}/.cargo"
+    local default_rustup_home="${HOME%/}/.rustup"
     local cargo_home rustup_home
-    cargo_home=$(resolve_tool_home "${CARGO_HOME:-}" "${HOME}/.cargo")
-    rustup_home=$(resolve_tool_home "${RUSTUP_HOME:-}" "${HOME}/.rustup")
+    cargo_home=$(resolve_tool_home "${CARGO_HOME:-}" "$default_cargo_home")
+    rustup_home=$(resolve_tool_home "${RUSTUP_HOME:-}" "$default_rustup_home")
 
-    if mole_cleanup_targets_exist \
+    local cargo_home_ok=true
+    if [[ "$cargo_home" != "$default_cargo_home" && ! -d "${cargo_home}/registry/index" ]]; then
+        cargo_home_ok=false
+    fi
+    if [[ "$cargo_home_ok" == "true" ]] && mole_cleanup_targets_exist \
         "${cargo_home}/registry/cache"/*; then
         local rust_state=0
         rust_build_process_state || rust_state=$?
@@ -1492,7 +1818,42 @@ clean_dev_rust() {
             note_activity
         fi
     fi
-    safe_clean "${rustup_home}/downloads"/* "Rustup downloads cache"
+
+    local rustup_home_ok=true
+    if [[ "$rustup_home" != "$default_rustup_home" && ! -d "${rustup_home}/toolchains" && ! -f "${rustup_home}/settings.toml" ]]; then
+        rustup_home_ok=false
+    fi
+    if [[ "$rustup_home_ok" == "true" && -d "${rustup_home}/downloads" ]] && mole_cleanup_targets_exist \
+        "${rustup_home}/downloads"/*; then
+        local rustup_state=0
+        rustup_process_state || rustup_state=$?
+        if [[ $rustup_state -eq 0 ]]; then
+            mole_defer_cleanup_family "Rustup"
+        elif [[ $rustup_state -eq 1 ]]; then
+            local rustup_downloads_root="${rustup_home}/downloads"
+            local physical_rustup_downloads
+            if ! physical_rustup_downloads=$(rust_cache_root_physical_path "$rustup_home" "$rustup_downloads_root"); then
+                echo -e "  ${GRAY}${ICON_WARNING}${NC} Rustup downloads cache · stopped (cache path leaves RUSTUP_HOME)"
+                note_activity
+                return 0
+            fi
+            local _MOLE_RUST_CARGO_HOME="$rustup_home"
+            local _MOLE_RUST_CACHE_ROOT="$rustup_downloads_root"
+            local _MOLE_RUST_CACHE_PHYSICAL="$physical_rustup_downloads"
+            local _MOLE_DEV_PROCESS_GUARD_UNKNOWN_REASON="process or cache path state unknown"
+            local rustup_clean_rc=0
+            _dev_safe_clean_process_guarded \
+                rustup_downloads_cleanup_state \
+                "Rustup" \
+                "Rustup downloads cache" \
+                "${rustup_downloads_root}"/* \
+                "Rustup downloads cache" || rustup_clean_rc=$?
+            [[ $rustup_clean_rc -le 1 ]] || return "$rustup_clean_rc"
+        else
+            echo -e "  ${GRAY}${ICON_WARNING}${NC} Rustup downloads cache · stopped (process state unknown)"
+            note_activity
+        fi
+    fi
 }
 # Ruby/gem ecosystem caches (not installed versions).
 clean_dev_ruby() {
@@ -1767,9 +2128,51 @@ clean_dev_cloud() {
     safe_clean ~/.config/gcloud/logs/* "Google Cloud logs"
     safe_clean ~/.azure/logs/* "Azure CLI logs"
 }
+# TypeScript's shared global typings cache (~/Library/Caches/typescript and
+# ~/.cache/typescript) is written by tsserver inside VS Code family editors,
+# Zed, Trae, or standalone language servers. Returns tri-state:
+# 0 active, 1 idle, 2 unknown.
+typescript_cache_process_state() {
+    mole_pgrep_any \
+        -x "Code" \
+        -x "Code - Insiders" \
+        -x "Cursor" \
+        -x "Windsurf" \
+        -x "VSCodium" \
+        -x "Zed" \
+        -x "Zed Preview" \
+        -x "Trae" \
+        -x "tsserver" \
+        -x "typescript-language-server" \
+        -x "vtsls" \
+        -f '(/Visual Studio Code( - Insiders)?|/Cursor|/Windsurf|/VSCodium|/Zed( Preview)?|/Trae)[.]app/' \
+        -f '(^|[[:space:]/])(tsserver([.]js)?|typescript-language-server|vtsls)([[:space:]]|$)'
+}
+
+clean_dev_typescript() {
+    local -a ts_targets=()
+    local ts_root ts_entry
+    for ts_root in "$HOME/Library/Caches/typescript" "$HOME/.cache/typescript"; do
+        [[ -d "$ts_root" && ! -L "$ts_root" ]] || continue
+        for ts_entry in "$ts_root"/*; do
+            [[ -e "$ts_entry" || -L "$ts_entry" ]] && ts_targets+=("$ts_entry")
+        done
+    done
+    [[ ${#ts_targets[@]} -gt 0 ]] || return 0
+    local ts_rc=0
+    _dev_safe_clean_process_guarded \
+        typescript_cache_process_state \
+        "TypeScript" \
+        "TypeScript cache" \
+        "${ts_targets[@]}" \
+        "TypeScript cache" || ts_rc=$?
+    [[ $ts_rc -le 1 ]] || return "$ts_rc"
+    return 0
+}
+
 # Frontend build caches.
 clean_dev_frontend() {
-    safe_clean ~/.cache/typescript/* "TypeScript cache"
+    clean_dev_typescript
     safe_clean ~/.cache/electron/* "Electron cache"
     safe_clean ~/.cache/node-gyp/* "node-gyp cache"
     safe_clean ~/.node-gyp/* "node-gyp build cache"
@@ -2760,11 +3163,22 @@ _MOLE_SIMCTL_XCODE_APP_ROOTS=(
     "$HOME/Applications"
 )
 
+# Both checks below can start xcodebuild: `xcrun --find` runs `xcodebuild
+# -find` whenever its lookup cache (xcrun_db) misses, and the first-launch check
+# is xcodebuild itself. On an Intel Mac (i5-5350U, macOS 12.7.6, Xcode 14.2) a
+# cold xcodebuild start took 12.1s, and an xcrun lookup with its cache cleared
+# took 1.3s warm, so the old 2s and 5s bounds failed every check in a cold mo
+# clean: XCTestDevices and the simulator caches were skipped as "process state
+# unknown", the unavailable-simulator step said simctl could not be resolved,
+# and a 1.3GB CoreSimulator dyld cache stayed. Warm, each takes about a second;
+# a timeout still keeps simctl off.
+_MOLE_XCODEBUILD_PROBE_SEC=30
+
 _simctl_developer_dir_is_usable() {
     local developer_dir="$1"
     [[ -d "$developer_dir" ]] || return 1
 
-    run_with_timeout "$MOLE_TIMEOUT_QUICK_DETECT_SEC" \
+    run_with_timeout "$_MOLE_XCODEBUILD_PROBE_SEC" \
         env "DEVELOPER_DIR=$developer_dir" xcrun --find simctl > /dev/null 2>&1
 }
 
@@ -2775,13 +3189,13 @@ _simctl_developer_dir_is_usable() {
 # status query first and leave simctl alone until Xcode itself finishes setup.
 # A developer dir without its own xcodebuild cannot be checked and is used as
 # before; a timeout or any other status keeps simctl off, and a signal is
-# returned so the run cancels. The bound is the medium probe because a cold
-# xcodebuild start is far slower than the warm 0.1 s.
+# returned so the run cancels. The bound is the xcodebuild start bound above,
+# because a cold xcodebuild start is far slower than the warm 0.1 s.
 _simctl_first_launch_complete() {
     local developer_dir="$1"
     local xcodebuild_bin="$developer_dir/usr/bin/xcodebuild"
     [[ -x "$xcodebuild_bin" ]] || return 0
-    run_with_timeout "$MOLE_TIMEOUT_MEDIUM_PROBE_SEC" \
+    run_with_timeout "$_MOLE_XCODEBUILD_PROBE_SEC" \
         env "DEVELOPER_DIR=$developer_dir" "$xcodebuild_bin" -checkFirstLaunchStatus > /dev/null 2>&1
 }
 
@@ -2804,6 +3218,7 @@ _simctl_accept_developer_dir() {
 # silently switch the caller to a different Xcode installation.
 _resolve_simctl_developer_dir() {
     _MOLE_SIMCTL_DEVELOPER_DIR=""
+    _MOLE_SIMCTL_NEEDS_DEVELOPER_DIR=false
     _MOLE_SIMCTL_RESOLUTION_STATUS="unavailable"
 
     if [[ -n "${DEVELOPER_DIR:-}" ]]; then
@@ -2868,6 +3283,7 @@ _resolve_simctl_developer_dir() {
 
     if [[ ${#candidates[@]} -eq 1 ]]; then
         _simctl_accept_developer_dir "${candidates[0]}" || return 1
+        _MOLE_SIMCTL_NEEDS_DEVELOPER_DIR=true
         debug_log "Using detected Xcode for simctl: ${candidates[0]%/Contents/Developer}"
         return 0
     fi
@@ -3040,7 +3456,7 @@ check_orphaned_simulator_runtimes() {
     # only absence of evidence.
     [[ "$device_json" == *'"devices"'* ]] || return 0
 
-    local id platform version build size_bytes size_note build_note
+    local id platform version build size_bytes size_note build_note command_hint
     # Rows print below the caller's spinner line, so clear it first.
     stop_section_spinner
     while IFS=$'\t' read -r id platform version build size_bytes; do
@@ -3048,7 +3464,12 @@ check_orphaned_simulator_runtimes() {
         size_note=""
         [[ "$size_bytes" =~ ^[0-9]+$ ]] && size_note=", $(bytes_to_human "$size_bytes")"
         build_note="${build:+ ($build)}"
-        echo -e "  ${GRAY}${ICON_REVIEW}${NC} Orphaned simulator runtime · ${platform} ${version}${build_note}${size_note} · no devices · remove with ${GRAY}xcrun simctl runtime delete ${id}${NC}"
+        if [[ "${_MOLE_SIMCTL_NEEDS_DEVELOPER_DIR:-false}" == "true" && -n "${_MOLE_SIMCTL_DEVELOPER_DIR:-}" ]]; then
+            printf -v command_hint 'env DEVELOPER_DIR=%q xcrun simctl runtime delete %q' "$_MOLE_SIMCTL_DEVELOPER_DIR" "$id"
+        else
+            printf -v command_hint 'xcrun simctl runtime delete %q' "$id"
+        fi
+        printf '  %s%s%s Orphaned simulator runtime · %s %s%s%s · no devices · remove with %s%s%s\n' "$GRAY" "$ICON_REVIEW" "$NC" "$platform" "$version" "$build_note" "$size_note" "$GRAY" "$command_hint" "$NC"
         note_activity
     done < <(_simctl_orphan_runtime_rows "$device_json" "$runtime_json")
     return 0
@@ -4314,7 +4735,7 @@ _automation_browser_process_records() {
             command = $9
             for (i = 10; i <= NF; i++) command = command " " $i
         }
-        command ~ /(playwright_chromiumdev_profile|puppeteer_dev_chrome_profile|puppeteer_dev_firefox_profile)/ {
+        command ~ /(playwright_chromiumdev_profile|puppeteer_dev_chrome_profile|puppeteer_dev_firefox_profile|agent-browser-chrome-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f]-)/ {
             print $1 "|" $4 " " $5 " " $6 " " $7 " " $8
         }'
 }
@@ -4362,7 +4783,8 @@ clean_dev_automation_browsers() {
         now=$(date +%s)
         for d in "$tmpdir"playwright_chromiumdev_profile-* \
             "$tmpdir"puppeteer_dev_chrome_profile-* \
-            "$tmpdir"puppeteer_dev_firefox_profile-*; do
+            "$tmpdir"puppeteer_dev_firefox_profile-* \
+            "$tmpdir"agent-browser-chrome-????????-????-????-????-????????????; do
             [[ -d "$d" ]] || continue
             age_hours=$(((now - $("$STAT_BSD" -f %m "$d" 2> /dev/null || echo "$now")) / 3600))
             [[ "$age_hours" -ge 2 ]] || continue
@@ -4512,6 +4934,65 @@ clean_dart_analysis_cache() {
 }
 
 # Other language tool caches.
+nuget_process_state() {
+    # dotnet runs restores and its MSBuild nodes; mono runs nuget.exe and the
+    # older msbuild.
+    mole_pgrep_any -x dotnet -x msbuild -x mono
+}
+
+_nuget_cache_ancestors_safe() {
+    local nuget_data="$HOME/.local/share/NuGet"
+    [[ -d "$nuget_data" && ! -L "$nuget_data" && ! -L "$HOME/.local" && ! -L "$HOME/.local/share" ]]
+}
+
+_nuget_cache_guard_state() {
+    local item="${_MOLE_DEV_GUARDED_PATH:-}"
+    if [[ -n "$item" ]]; then
+        _nuget_cache_ancestors_safe || return 2
+        local nuget_data="$HOME/.local/share/NuGet"
+        local parent="${item%/*}"
+        case "$parent" in
+            "$nuget_data/http-cache" | "$nuget_data/plugin-cache")
+                [[ -d "$parent" && ! -L "$parent" ]] || return 2
+                ;;
+            "$nuget_data")
+                [[ ! -L "$item" ]] || return 2
+                ;;
+            *)
+                return 2
+                ;;
+        esac
+    fi
+    nuget_process_state
+}
+
+# NuGet's download caches outside ~/.nuget. On macOS NuGet keeps them under
+# ~/.local/share/NuGet: http-cache holds a copy of every downloaded .nupkg
+# (restores extract into ~/.nuget/packages, which stays) and plugin-cache the
+# credential providers' answers. NuGet before the http-cache rename used
+# v3-cache and plugins-cache, and its own migration deletes those whole.
+# Removed directly, like the Windows CLI's NuGet rows, and only while no .NET
+# process runs, since a restore in progress reads and writes the cache.
+clean_nuget_http_cache() {
+    local nuget_data="$HOME/.local/share/NuGet"
+    _nuget_cache_ancestors_safe || return 0
+    local -a http_targets=()
+    [[ ! -L "$nuget_data/http-cache" ]] && http_targets+=("$nuget_data"/http-cache/*)
+    [[ ! -L "$nuget_data/v3-cache" ]] && http_targets+=("$nuget_data/v3-cache")
+    if [[ ${#http_targets[@]} -gt 0 ]]; then
+        _dev_safe_clean_owner_absent_cache _nuget_cache_guard_state "dotnet" \
+            "${http_targets[@]}" "NuGet HTTP cache" || return $?
+    fi
+    _nuget_cache_ancestors_safe || return 0
+    local -a plugin_targets=()
+    [[ ! -L "$nuget_data/plugin-cache" ]] && plugin_targets+=("$nuget_data"/plugin-cache/*)
+    [[ ! -L "$nuget_data/plugins-cache" ]] && plugin_targets+=("$nuget_data/plugins-cache")
+    if [[ ${#plugin_targets[@]} -gt 0 ]]; then
+        _dev_safe_clean_owner_absent_cache _nuget_cache_guard_state "dotnet" \
+            "${plugin_targets[@]}" "NuGet plugins cache"
+    fi
+}
+
 clean_dev_other_langs() {
     safe_clean ~/.composer/cache/* "PHP Composer cache (legacy)"
     safe_clean ~/Library/Caches/composer/* "PHP Composer cache"
@@ -4520,6 +5001,7 @@ clean_dev_other_langs() {
     # ~/.m2/repository: emptying it forces a full re-download on the next
     # build. Both stay off the delete path and are surfaced by
     # `check_large_file_candidates` (lib/clean/user.sh) for review instead.
+    clean_nuget_http_cache || return $?
     # safe_clean ~/.pub-cache/* "Dart Pub cache"
     clean_dart_analysis_cache || return $?
     safe_clean ~/.cache/bazel/* "Bazel cache"
@@ -4825,9 +5307,10 @@ codex_sparkle_staging_has_open_files() {
     fi
 
     # `lsof +D` returns 1 when no open files match. Timeouts or other failures
-    # are different. Some probe errors also return 1, so stderr must be empty
+    # are different. Some probe errors also return 1, so stderr must contain no
+    # real diagnostic (ignoring harmless unreachable SMB/NFS mount warnings)
     # before treating that status as a reliable no-match.
-    [[ "$lsof_rc" -eq 1 && ! -s "$lsof_error_file" ]] && return 1
+    [[ "$lsof_rc" -eq 1 ]] && ! _mole_lsof_stderr_has_error "$lsof_error_file" && return 1
     return 2
 }
 
@@ -6157,6 +6640,113 @@ clean_chrome_devtools_mcp_caches() {
     fi
 }
 
+# Playwright MCP (@playwright/mcp) keeps one persistent Chromium profile per
+# client under ~/Library/Caches/ms-playwright-mcp/mcp-<browser>-<hash>, so
+# cookies and sign-ins survive between sessions. should_protect_path keeps
+# every profile and lets only its Default cache leaves through; this cleans
+# those leaves. Measured with Chrome 148 on four idle profiles: 737 MB of
+# HTTP and code cache. Several MCP clients can each run a Chrome on their own
+# profile at once, so a busy profile is left out instead of deferring all of
+# them: a Chrome started with that --user-data-dir, or a SingletonLock naming
+# a live pid, keeps it. The idle ones share one row and one guard, which asks
+# again for every profile in the batch right before each delete.
+_MOLE_PLAYWRIGHT_MCP_PROFILES=()
+
+_playwright_mcp_profile_state() {
+    local profile="$1"
+    app_support_dir_in_use "$profile" && return 0
+    local escaped=""
+    escaped=$(_mole_regex_escape "$profile") || return 2
+    mole_pgrep_any -f "user-data-dir=${escaped}( |\$)"
+}
+
+playwright_mcp_profiles_process_state() {
+    [[ ${#_MOLE_PLAYWRIGHT_MCP_PROFILES[@]} -gt 0 ]] || return 2
+    local item="${_MOLE_DEV_GUARDED_PATH:-}"
+    if [[ -n "$item" ]]; then
+        local mcp_root="$HOME/Library/Caches/ms-playwright-mcp"
+        local leaf_dir="${item%/*}"
+        local default_dir="${leaf_dir%/*}"
+        [[ -d "$mcp_root" && ! -L "$mcp_root" && -d "$leaf_dir" && ! -L "$leaf_dir" ]] || return 2
+        codex_staging_physical_path "$default_dir" "$mcp_root" any > /dev/null || return 2
+    fi
+    local profile state aggregate=1
+    for profile in "${_MOLE_PLAYWRIGHT_MCP_PROFILES[@]}"; do
+        state=0
+        _playwright_mcp_profile_state "$profile" || state=$?
+        [[ $state -ne 0 ]] || return 0
+        [[ $state -eq 1 ]] || aggregate=2
+    done
+    return "$aggregate"
+}
+
+clean_playwright_mcp_caches() {
+    local mcp_root="$HOME/Library/Caches/ms-playwright-mcp"
+    [[ -d "$mcp_root" && ! -L "$mcp_root" ]] || return 0
+
+    local -a leaves=("Cache" "Code Cache" "GPUCache" "DawnGraphiteCache" "DawnWebGPUCache")
+    local -a idle_profiles=()
+    local profile leaf linked state busy=false unknown=false
+    for profile in "$mcp_root"/mcp-*; do
+        [[ -d "$profile" && ! -L "$profile" ]] || continue
+        # Refuse a profile whose path or Default folder is a link, and any
+        # linked cache leaf, so the sweep never follows one out of the root.
+        if ! codex_staging_physical_path "$profile/Default" "$mcp_root" any > /dev/null; then
+            debug_log "Playwright MCP profile skipped: $profile"
+            continue
+        fi
+        linked=false
+        for leaf in "${leaves[@]}"; do
+            [[ -L "$profile/Default/$leaf" ]] && linked=true
+        done
+        if [[ "$linked" == "true" ]]; then
+            debug_log "Playwright MCP profile skipped, linked cache leaf: $profile"
+            continue
+        fi
+        mole_cleanup_targets_exist \
+            "$profile/Default/Cache"/* \
+            "$profile/Default/Code Cache"/* \
+            "$profile/Default/GPUCache"/* \
+            "$profile/Default/DawnGraphiteCache"/* \
+            "$profile/Default/DawnWebGPUCache"/* || continue
+
+        state=0
+        _playwright_mcp_profile_state "$profile" || state=$?
+        case "$state" in
+            1) idle_profiles+=("$profile") ;;
+            0)
+                busy=true
+                debug_log "Playwright MCP profile in use, kept: $profile"
+                ;;
+            *) unknown=true ;;
+        esac
+    done
+
+    [[ "$busy" == "true" ]] && mole_defer_cleanup_family "Playwright MCP"
+    if [[ "$unknown" == "true" ]]; then
+        echo -e "  ${GRAY}${ICON_WARNING}${NC} Playwright MCP caches · skipped (process state unknown)"
+        note_activity
+    fi
+    [[ ${#idle_profiles[@]} -gt 0 ]] || return 0
+
+    # List the leaves' contents only now, right before the guarded sink.
+    local -a targets=()
+    for profile in "${idle_profiles[@]}"; do
+        for leaf in "${leaves[@]}"; do
+            if mole_cleanup_targets_exist "$profile/Default/$leaf"/*; then
+                targets+=("$profile/Default/$leaf"/*)
+            fi
+        done
+    done
+    [[ ${#targets[@]} -gt 0 ]] || return 0
+
+    local -a _MOLE_PLAYWRIGHT_MCP_PROFILES=("${idle_profiles[@]}")
+    local rc=0
+    _dev_safe_clean_process_guarded playwright_mcp_profiles_process_state "Playwright MCP" \
+        "Playwright MCP caches" "${targets[@]}" "Playwright MCP cache" || rc=$?
+    [[ $rc -le 1 ]] || return "$rc"
+}
+
 # agent-browser (vercel-labs/agent-browser) downloads a full Chrome for Testing
 # build on each `agent-browser install` into ~/.agent-browser/browsers and never
 # removes the previous ones, about 360 MB each (#1748). It launches the chrome-*
@@ -6437,6 +7027,8 @@ clean_dev_misc() {
     # with the revision. Keep this surface read-only.
     # Chrome DevTools MCP keeps a Chromium profile; clean only rebuildable caches.
     clean_chrome_devtools_mcp_caches
+    # Playwright MCP keeps persistent profiles; clean only their cache leaves.
+    clean_playwright_mcp_caches || return $?
     # Claude Code state under ~/.claude can include persistent memory,
     # plugin registry data, hooks, and session context. Do not clean it
     # automatically; users can remove specific paths manually if needed.

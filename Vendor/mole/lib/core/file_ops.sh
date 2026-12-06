@@ -243,7 +243,11 @@ _mole_user_cache_scope() {
     # stay outside this gate; they have their own process probes. The separator
     # is excluded so the caller can split this Bash-3.2-compatible record.
     [[ "$component" == *.* && "$component" != .* && "$component" != *"|"* ]] || return 1
-    printf '%s|%s\n' "$component" "$scope_type"
+    if [[ $# -gt 1 ]]; then
+        printf -v "$2" '%s|%s' "$component" "$scope_type"
+    else
+        printf '%s|%s\n' "$component" "$scope_type"
+    fi
     return 0
 }
 
@@ -949,7 +953,7 @@ _mole_should_refuse_live_user_cache_path() {
     _MOLE_CONTAINER_CACHE_PROBE_PARENT_ID=""
     _MOLE_CONTAINER_CACHE_PROBE_TARGET_ID=""
     local scope=""
-    scope=$(_mole_user_cache_scope "$path") || return 1
+    _mole_user_cache_scope "$path" scope || return 1
     local owner="${scope%%|*}"
     local scope_type="${scope#*|}"
 
@@ -1085,8 +1089,10 @@ _mole_path_is_within_existing_root() {
 # Deletion policy only. App/data protection stays in app_protection.sh.
 _mole_is_critical_deletion_path() {
     local path="$1"
+    local lower_path=""
+    mole_ascii_lowercase lower_path "$path"
 
-    case "$path" in
+    case "$lower_path" in
         # Homebrew (Intel) and user-installed software live here; individual
         # entries stay deletable. The Homebrew roots themselves are still
         # critical roots and must fall through to the deny arms below.
@@ -1098,17 +1104,17 @@ _mole_is_critical_deletion_path() {
             /dev | /dev/* | \
             /sbin | /sbin/* | \
             /usr | /usr/* | \
-            /System | /System/* | \
-            /Library | /Library/Apple | /Library/Apple/* | \
-            /Library/Application\ Support | \
-            /Library/Extensions | /Library/Extensions/* | \
-            /Library/Keychains | /Library/Keychains/* | \
-            /Applications | \
-            /Applications/Finder.app | /Applications/Finder.app/* | \
-            /Applications/Safari.app | /Applications/Safari.app/* | \
-            /Volumes | \
+            /system | /system/* | \
+            /library | /library/apple | /library/apple/* | \
+            /library/application\ support | \
+            /library/extensions | /library/extensions/* | \
+            /library/keychains | /library/keychains/* | \
+            /applications | \
+            /applications/finder.app | /applications/finder.app/* | \
+            /applications/safari.app | /applications/safari.app/* | \
+            /volumes | \
             /opt | /opt/homebrew | \
-            /Users | /Users/Shared | /Users/Guest | /Users/Guest/*)
+            /users | /users/shared | /users/guest | /users/guest/*)
             return 0
             ;;
         /private | /private/tmp)
@@ -1128,8 +1134,8 @@ _mole_is_critical_deletion_path() {
     # deletable. A single case glob cannot express "exactly one component
     # under /Users", so match one level here: this catches the empty-variable
     # collapse "/Users/$user/$leaf" -> "/Users/<name>" that would otherwise
-    # hand rm -rf an entire home directory.
-    if [[ "$path" == /Users/* && "$path" != /Users/*/* ]]; then
+    # hand rm -rf an entire home directory, including APFS case variants.
+    if [[ "$lower_path" == /users/* && "$lower_path" != /users/*/* ]]; then
         return 0
     fi
 

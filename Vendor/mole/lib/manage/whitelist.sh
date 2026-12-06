@@ -25,7 +25,8 @@ readonly WHITELIST_CONFIG_OPTIMIZE_LEGACY="$HOME/.config/mole/whitelist_checks"
 # Default / safety whitelist patterns defined in lib/core/base.sh:
 # - DEFAULT_WHITELIST_PATTERNS
 # - SAFETY_WHITELIST_PATTERNS (always merged for clean mode)
-# - FINDER_METADATA_SENTINEL
+# - FINDER_METADATA_SENTINEL (AppleDouble metadata, optional default)
+# - DS_STORE_SENTINEL (optional default)
 
 # Save whitelist patterns to config (defaults to "clean" for legacy callers)
 save_whitelist_patterns() {
@@ -50,7 +51,7 @@ save_whitelist_patterns() {
         header_text="# Mole Optimization Whitelist - These checks will be skipped during optimization"
     else
         config_file="$WHITELIST_CONFIG_CLEAN"
-        header_text="# Mole Whitelist - Protected paths won't be deleted\n# Saved selections replace optional defaults; built-in safety protections still apply.\n# Add one pattern per line to keep items safe."
+        header_text="# Mole Whitelist - Protected paths won't be deleted\n${WHITELIST_CLEAN_FORMAT_PREFIX}${WHITELIST_CLEAN_FORMAT_VERSION}\n# Saved selections replace optional defaults; built-in safety protections still apply.\n# Add one pattern per line to keep items safe."
     fi
 
     ensure_user_file "$config_file"
@@ -161,7 +162,7 @@ RubyGems package cache|$HOME/.gem/ruby/*/cache/*.gem|package_manager
 RubyGems spec cache|$HOME/.gem/specs/*|package_manager
 Conda package metadata/tarball cache|$HOME/.conda/pkgs|package_manager
 Anaconda package metadata/tarball cache|$HOME/anaconda3/pkgs|package_manager
-Playwright browser binaries|$HOME/Library/Caches/ms-playwright*|ai_ml_cache
+Playwright browser binaries|$HOME/Library/Caches/ms-playwright|ai_ml_cache
 Camoufox browser binaries|$HOME/Library/Caches/camoufox*|ai_ml_cache
 Cypress test runner binaries|$HOME/Library/Caches/Cypress*|ai_ml_cache
 Safari web browser cache|$HOME/Library/Caches/com.apple.Safari/*|browser_cache
@@ -196,8 +197,9 @@ EOF
     if darwin_user_cache=$(mole_darwin_user_cache_root); then
         printf 'Clang module cache|%s/clang/*|compiler_cache\n' "$darwin_user_cache"
     fi
-    # Add FINDER_METADATA with constant reference
-    echo "Finder metadata, .DS_Store|$FINDER_METADATA_SENTINEL|system_cache"
+    # Finder metadata and .DS_Store are independently optional in format 2.
+    echo "Finder metadata|$FINDER_METADATA_SENTINEL|system_cache"
+    echo ".DS_Store|$DS_STORE_SENTINEL|system_cache"
 }
 
 # Get all optimize items with their patterns
@@ -247,13 +249,21 @@ load_whitelist() {
         fi
     fi
 
+    local format_version=0
     if [[ $config_state -eq 0 ]]; then
+        local detected
         while IFS= read -r line || [[ -n "$line" ]]; do
             # shellcheck disable=SC2295
             line="${line#"${line%%[![:space:]]*}"}"
             # shellcheck disable=SC2295
             line="${line%"${line##*[![:space:]]}"}"
-            [[ -z "$line" || "$line" =~ ^# ]] && continue
+            if [[ -z "$line" || "$line" =~ ^# ]]; then
+                if [[ "$mode" == "clean" ]]; then
+                    detected=$(mole_whitelist_format_from_comment "$line")
+                    [[ -n "$detected" ]] && format_version="$detected"
+                fi
+                continue
+            fi
             patterns+=("$line")
         done < "$config_file"
     else
@@ -293,6 +303,12 @@ load_whitelist() {
             if [[ "$mode" == "clean" ]] && patterns_equivalent "$pattern" "$HOME/Library/Developer/Xcode/iOS DeviceSupport/*/Symbols/System/Library/Caches/*"; then
                 pattern="$HOME/Library/Developer/Xcode/* DeviceSupport/*/Symbols/System/Library/Caches/*"
             fi
+            # Playwright browser binaries used to be saved as ms-playwright*,
+            # which also matched ms-playwright-mcp and hid its cache leaves
+            # (#2199). Narrow the legacy row to the exact binaries folder.
+            if [[ "$mode" == "clean" ]] && patterns_equivalent "$pattern" "$HOME/Library/Caches/ms-playwright*"; then
+                pattern="$HOME/Library/Caches/ms-playwright"
+            fi
             local duplicate="false"
             if [[ ${#unique_patterns[@]} -gt 0 ]]; then
                 for existing in "${unique_patterns[@]}"; do
@@ -327,7 +343,9 @@ load_whitelist() {
     fi
 
     # Hard safety defaults always reach existing clean whitelist files (#1396).
+    # Pre-split files also keep .DS_Store protection (#2214).
     if [[ "$mode" == "clean" ]]; then
+        migrate_pre_split_ds_store_whitelist "$format_version"
         ensure_safety_whitelist_patterns
     fi
 }
