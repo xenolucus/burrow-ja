@@ -21,7 +21,13 @@ readonly MOLE_ERR_OWNER_UNVERIFIED=16
 readonly MOLE_ERR_APP_REAPPEARED=17
 
 # Ensure dependencies are loaded
-_MOLE_CORE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [[ -z "${_MOLE_CORE_DIR:-}" ]]; then
+    _mole_src="${BASH_SOURCE[0]}"
+    _mole_dir="${_mole_src%/*}"
+    [[ "$_mole_dir" == "$_mole_src" ]] && _mole_dir="."
+    _MOLE_CORE_DIR="$(cd "$_mole_dir" && pwd)"
+    unset _mole_src _mole_dir
+fi
 if [[ -z "${MOLE_BASE_LOADED:-}" ]]; then
     # shellcheck source=lib/core/base.sh
     source "$_MOLE_CORE_DIR/base.sh"
@@ -904,16 +910,48 @@ _mole_container_cache_has_open_handle() {
     return 1
 }
 
+# An Electron app that never asks for the single-instance lock writes no
+# SingletonLock (MongoDB Compass 1.53.4 ran without one), but Chromium
+# starts its helpers with --user-data-dir=<userData>. Returns 1 only when
+# pgrep answers that no process names the folder that way; a match, a
+# timeout or any other pgrep failure returns 0, because an unknown owner
+# must not authorize deletion.
+# Only a folder with Code Cache or GPUCache is asked, so the other folders
+# under Application Support cost no process probe. The value must end the
+# command line or be followed by another "--" option, so ".../Foo" is not
+# read out of ".../Foo Bar".
+_app_support_dir_named_by_running_process() {
+    local dir="$1"
+    [[ -d "$dir/Code Cache" || -d "$dir/GPUCache" ]] || return 1
+    local escaped=""
+    escaped=$(_mole_regex_escape "$dir") || return 0
+    [[ -n "$escaped" ]] || return 0
+    local pgrep_rc=0
+    run_with_timeout "$MOLE_TIMEOUT_QUICK_DETECT_SEC" pgrep -f -- \
+        "--user-data-dir=${escaped}( --|\$)" < /dev/null > /dev/null 2>&1 || pgrep_rc=$?
+    [[ $pgrep_rc -eq 1 ]] && return 1
+    # Callers read any non-zero answer as idle, so an interrupt cannot be
+    # returned; record it so the next deletion sink stops the run instead.
+    if mole_rc_signal "$pgrep_rc"; then
+        _mole_record_clean_cancellation "$pgrep_rc" "Application Support owner probe"
+    fi
+    return 0
+}
+
 # Chromium and Electron apps hold <userData>/SingletonLock, a link to
 # "<host>-<pid>", while they run and remove it when they quit, so a live pid
 # means the Code Cache and GPUCache beside it are in use (Docker Desktop,
 # VS Code, T3 Code). Returns 0 while the app runs or the lock cannot be read,
-# 1 when there is no lock or its pid is gone. Lives here, not in a clean
+# 1 when its pid is gone. Without a lock, a running process started with
+# --user-data-dir=<this folder> decides instead. Lives here, not in a clean
 # module, because both the Application Support sweep and the Service Worker
 # cleaner ask it.
 app_support_dir_in_use() {
     local lock="$1/SingletonLock"
-    [[ -L "$lock" ]] || return 1
+    if [[ ! -L "$lock" ]]; then
+        _app_support_dir_named_by_running_process "$1"
+        return
+    fi
     local target="" pid=""
     target=$(readlink "$lock" 2> /dev/null) || return 0
     pid="${target##*-}"
@@ -956,6 +994,17 @@ _mole_should_refuse_live_user_cache_path() {
     _mole_user_cache_scope "$path" scope || return 1
     local owner="${scope%%|*}"
     local scope_type="${scope#*|}"
+
+    # When complete lsof visibility is already memoized as unknown, a container
+    # cache handle probe cannot prove idleness, so skip rebuilding the process
+    # table for an existing target that is already guaranteed to be retained.
+    # Never probe _mole_complete_lsof_mode here so its memoization ordering stays intact.
+    if [[ -e "$path" && "$scope_type" == "container" &&
+        "${_MOLE_DEFER_CONTAINER_HANDLE_PROBE:-false}" != "true" &&
+        "${_MOLE_COMPLETE_LSOF_MODE:-}" == "unknown" ]]; then
+        debug_log "Container cache handle not conclusively idle, keep: $path"
+        return 0
+    fi
 
     local process_state=0
     _mole_user_cache_owner_process_state "$owner" || process_state=$?
@@ -1202,6 +1251,108 @@ _mole_record_uninstall_refusal() {
     _MOLE_UNINSTALL_REFUSAL_REASONS+=("$2")
 }
 
+# Resolve a symlink target component-by-component from the symlink's physical
+# parent directory. Expands intermediate symlinks (including dangling ones) up
+# to a hop cap so symlink loops fail closed and chains like `middle/child`
+# (where `middle -> /etc/missing`) still trip protected-path checks. Preserves
+# literal trailing newlines via sentinels on pwd/readlink.
+_MOLE_RESOLVED_SYMLINK_TARGET=""
+_mole_resolve_symlink_target_path() {
+    local link_path="$1"
+    local link_target="$2"
+    _MOLE_RESOLVED_SYMLINK_TARGET=""
+
+    local -a stack=()
+    local depth=0
+    local pending=""
+
+    if [[ "$link_target" == /* ]]; then
+        pending="${link_target#/}"
+    else
+        local link_dir="${link_path%/*}"
+        [[ -n "$link_dir" ]] || link_dir="/"
+        local physical_link_dir=""
+        physical_link_dir=$(CDPATH='' cd -P -- "$link_dir" 2> /dev/null && pwd -P && printf x) || return 1
+        physical_link_dir="${physical_link_dir%$'\n'x}"
+
+        local init_rest="${physical_link_dir#/}"
+        local init_seg=""
+        while [[ -n "$init_rest" ]]; do
+            if [[ "$init_rest" == */* ]]; then
+                init_seg="${init_rest%%/*}"
+                init_rest="${init_rest#*/}"
+            else
+                init_seg="$init_rest"
+                init_rest=""
+            fi
+            [[ -n "$init_seg" ]] || continue
+            stack[depth]="$init_seg"
+            depth=$((depth + 1))
+        done
+        pending="$link_target"
+    fi
+
+    local hops=0
+    local max_hops=40
+    local segment="" cur_path="" next_path="" next_target="" i=0
+    while [[ -n "$pending" ]]; do
+        if [[ "$pending" == */* ]]; then
+            segment="${pending%%/*}"
+            pending="${pending#*/}"
+        else
+            segment="$pending"
+            pending=""
+        fi
+        case "$segment" in
+            "" | ".")
+                continue
+                ;;
+            "..")
+                if [[ $depth -gt 0 ]]; then
+                    depth=$((depth - 1))
+                    unset "stack[$depth]"
+                fi
+                continue
+                ;;
+        esac
+
+        cur_path=""
+        i=0
+        while [[ $i -lt $depth ]]; do
+            cur_path+="/${stack[i]}"
+            i=$((i + 1))
+        done
+        next_path="${cur_path}/${segment}"
+
+        if [[ -L "$next_path" ]]; then
+            hops=$((hops + 1))
+            [[ $hops -le $max_hops ]] || return 1
+            next_target=$(readlink -n -- "$next_path" 2> /dev/null && printf x) || return 1
+            next_target="${next_target%x}"
+            if [[ "$next_target" == /* ]]; then
+                stack=()
+                depth=0
+                pending="${next_target#/}${pending:+/$pending}"
+            else
+                pending="${next_target}${pending:+/$pending}"
+            fi
+            continue
+        fi
+
+        stack[depth]="$segment"
+        depth=$((depth + 1))
+    done
+
+    local normalized=""
+    i=0
+    while [[ $i -lt $depth ]]; do
+        normalized+="/${stack[i]}"
+        i=$((i + 1))
+    done
+    [[ -n "$normalized" ]] || normalized="/"
+    _MOLE_RESOLVED_SYMLINK_TARGET="$normalized"
+}
+
 # Validate path for deletion (absolute, no traversal, not system dir)
 # A refusal leaves its fixed operations-log reason in _MOLE_VALIDATION_REASON
 # so the sink that asked can record why the path stayed.
@@ -1248,23 +1399,23 @@ validate_path_for_deletion() {
 
     # Check symlink target if path is a symbolic link
     if [[ -L "$path" ]]; then
-        local link_target
-        link_target=$(readlink "$path" 2> /dev/null) || {
+        local link_target=""
+        link_target=$(readlink -n -- "$path" 2> /dev/null && printf x) || {
             log_error "Cannot read symlink: $path"
             return 1
         }
+        link_target="${link_target%x}"
 
-        # Resolve relative symlinks to absolute paths for validation
-        local resolved_target="$link_target"
-        if [[ "$link_target" != /* ]]; then
-            local link_dir
-            link_dir=$(dirname "$path")
-            resolved_target=$(cd "$link_dir" 2> /dev/null && cd "$(dirname "$link_target")" 2> /dev/null && pwd)/$(basename "$link_target") || resolved_target=""
+        if ! _mole_resolve_symlink_target_path "$policy_path" "$link_target"; then
+            log_error "Cannot resolve symlink target: $path -> $link_target"
+            return 1
         fi
+        local resolved_target="$_MOLE_RESOLVED_SYMLINK_TARGET"
 
         # Validate resolved target against protected paths
         if [[ -n "$resolved_target" ]]; then
-            resolved_target=$(_mole_normalize_deletion_policy_path "$resolved_target")
+            resolved_target=$(_mole_normalize_deletion_policy_path "$resolved_target" && printf x)
+            resolved_target="${resolved_target%$'\n'x}"
             if _mole_is_critical_deletion_path "$resolved_target"; then
                 log_error "Symlink points to protected system path: $path -> $resolved_target"
                 return 1
@@ -1393,6 +1544,14 @@ validate_path_for_deletion() {
         if [[ "${MO_DEBUG:-0}" == "1" ]]; then
             log_warning "Path validation: endpoint-security agent cache skipped: $policy_path"
         fi
+        return 1
+    fi
+
+    # Licence caches that should_protect_path keeps sit under the
+    # /private/var/folders allowlist below, which returns before that check.
+    if declare -f is_licence_darwin_cache_path > /dev/null 2>&1 && is_licence_darwin_cache_path "$policy_path"; then
+        _mole_record_uninstall_refusal "$path" protected
+        debug_log "Path validation: licence cache under var/folders kept: $policy_path"
         return 1
     fi
 
@@ -1625,8 +1784,8 @@ safe_remove() {
         return 1
     fi
 
-    # Check if path exists
-    if [[ ! -e "$path" ]]; then
+    # Check if path exists (including dangling symlinks)
+    if [[ ! -e "$path" && ! -L "$path" ]]; then
         return 0
     fi
 
@@ -2123,12 +2282,13 @@ safe_sudo_remove() {
         return 1
     fi
 
-    if [[ ! -e "$path" ]]; then
+    if [[ ! -e "$path" && ! -L "$path" ]]; then
         return 0
     fi
 
     if [[ -L "$path" ]]; then
         log_error "Refusing to sudo remove symlink: $path"
+        log_operation "${MOLE_CURRENT_COMMAND:-clean}" "SKIPPED" "$path" "symlink"
         return 1
     fi
 
@@ -3526,6 +3686,10 @@ _mole_delete_log() {
     local target="$4"
 
     local log_file="${MOLE_DELETE_LOG:-$HOME/Library/Logs/mole/deletions.log}"
+    if [[ -L "$log_file" ]]; then
+        _mole_warn_log_broken "symlink: $log_file"
+        return 0
+    fi
     local log_dir
     log_dir="${log_file%/*}"
     [[ "$log_dir" != "$log_file" ]] || log_dir="."
@@ -3539,6 +3703,15 @@ _mole_delete_log() {
         return 0
     fi
 
+    # Rotate and restrict permissions once per deletions log path, including
+    # custom MOLE_DELETE_LOG overrides set after rotate_log_once ran.
+    if [[ "${_MOLE_DELETE_LOG_ROTATED_PATH:-}" != "$log_file" ]]; then
+        if [[ -e "$log_file" || -e "${log_file}.old" ]]; then
+            _mole_rotate_audit_log "$log_file" "$OPLOG_MAX_SIZE_DEFAULT"
+        fi
+        export _MOLE_DELETE_LOG_ROTATED_PATH="$log_file"
+    fi
+
     local ts
     ts=$(date '+%Y-%m-%dT%H:%M:%S%z' 2> /dev/null || echo "unknown")
 
@@ -3546,9 +3719,9 @@ _mole_delete_log() {
     _mole_escape_log_value size_kb "$size_kb"
     _mole_escape_log_value status "$status"
     _mole_escape_log_value target "$target"
-    if ! printf '%s\t%s\t%s\t%s\t%s\n' \
-        "$ts" "$mode" "$size_kb" "$status" "$target" \
-        >> "$log_file" 2> /dev/null; then
+    local log_line
+    printf -v log_line '%s\t%s\t%s\t%s\t%s' "$ts" "$mode" "$size_kb" "$status" "$target"
+    if ! _mole_append_private_lines "$log_file" "$log_line"; then
         _mole_warn_log_broken "write to: $log_file"
     fi
 }

@@ -62,7 +62,12 @@ readonly MOLE_PURGE_DEFAULT_SEARCH_PATHS=(
     "$HOME/Repos"
     "$HOME/Development"
     "$HOME/Developer"
-    "$HOME/Library/CloudStorage"
+    # File Provider roots (~/Library/CloudStorage) and iCloud Drive stay out of
+    # default discovery: provider trees materialize directory inodes while
+    # keeping inner files such as .git/index dataless, so automatic walks stall
+    # hydrating cloud metadata and risk cross-device cleanup. Users who want a
+    # cloud project scanned can still list it in ~/.config/mole/purge_paths,
+    # where [cloud] guards remain active.
     # AI agent worktree containers. These sit under dot directories, which
     # discover_project_dirs cannot reach: it globs "$HOME"/*/ and
     # is_project_container rejects any basename starting with a dot. Listing
@@ -323,7 +328,7 @@ mole_cachedir_tag_proves_build_output() {
     # The writers put their name in the comment under the signature; a bounded
     # read keeps a huge tag file from holding the scan.
     LC_ALL=C /usr/bin/head -c 1024 "$dir/$MOLE_CACHEDIR_TAG_NAME" 2> /dev/null |
-        LC_ALL=C /usr/bin/grep -q -e 'created by cargo' -e 'Swift Package Manager'
+        LC_ALL=C /usr/bin/grep -e 'created by cargo' -e 'Swift Package Manager' > /dev/null
 }
 
 mole_purge_quick_hint_target_names() {
@@ -377,7 +382,7 @@ mole_find_knows_dataless() {
         if [[ $probe_rc -eq 0 ]]; then
             _MOLE_FIND_KNOWS_DATALESS=yes
         elif mole_rc_timeout "$probe_rc"; then
-            _MOLE_FIND_KNOWS_DATALESS=timeout
+            _MOLE_FIND_KNOWS_DATALESS="timeout"
         else
             _MOLE_FIND_KNOWS_DATALESS=no
         fi

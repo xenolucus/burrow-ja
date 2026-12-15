@@ -2,7 +2,11 @@
 # Cache Cleanup Module
 set -euo pipefail
 
-_MOLE_CACHES_MODULE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+_mole_src="${BASH_SOURCE[0]}"
+_mole_dir="${_mole_src%/*}"
+[[ "$_mole_dir" == "$_mole_src" ]] && _mole_dir="."
+_MOLE_CACHES_MODULE_DIR="$(cd "$_mole_dir" && pwd)"
+unset _mole_src _mole_dir
 _MOLE_CACHES_MODULE_PATH="$_MOLE_CACHES_MODULE_DIR/${BASH_SOURCE[0]##*/}"
 # shellcheck disable=SC1091
 source "$_MOLE_CACHES_MODULE_DIR/purge_shared.sh"
@@ -122,6 +126,7 @@ clean_service_worker_cache() {
     local cleaned_count=0
     local protected_count=0
     local guard_stopped=false
+    local sw_origin_index="" sw_origin_hosts="" sw_origin_unread=false
     while IFS= read -r cache_dir; do
         [[ ! -d "$cache_dir" ]] && continue
         [[ "$cache_dir" == "$cache_path/"* ]] || return 1
@@ -130,20 +135,42 @@ clean_service_worker_cache() {
             return 124
         fi
 
-        # Extract a best-effort domain name from cache folder.
+        # Chromium names these folders by origin hash and cache UUID, so the
+        # folder name holds no domain; the origin is recorded in the index.txt
+        # beside the cache folders. Check every host that index names, then
+        # the folder name for layouts that carry the domain there.
+        local origin_index="${cache_dir%/*}/index.txt"
+        if [[ "$origin_index" != "$sw_origin_index" ]]; then
+            sw_origin_index="$origin_index"
+            sw_origin_hosts=""
+            sw_origin_unread=false
+            if [[ -f "$origin_index" && ! -L "$origin_index" ]]; then
+                local index_rc=0
+                sw_origin_hosts=$(LC_ALL=C grep -aoE 'https?://[A-Za-z0-9.-]+' \
+                    "$origin_index" 2> /dev/null) || index_rc=$?
+                # grep exits 1 when the index names no URL. Any other failure
+                # leaves the origin unknown, which keeps its caches.
+                [[ $index_rc -le 1 ]] || sw_origin_unread=true
+            fi
+        fi
         local domain=""
         domain=$(basename "$cache_dir" | grep -oE '[a-zA-Z0-9][-a-zA-Z0-9]*\.[a-zA-Z]{2,}' | head -1 || echo "")
-        local is_protected=false
-        for protected_domain in "${PROTECTED_SW_DOMAINS[@]}"; do
-            if [[ "$domain" == *"$protected_domain"* ]]; then
-                is_protected=true
-                protected_count=$((protected_count + 1))
-                break
-            fi
-        done
-        # Service Worker cache dirs are keyed by origin hash, so they never
-        # match PROTECTED_SW_DOMAINS even when the user added Chrome SW paths
-        # to their whitelist. Honor the whitelist explicitly, otherwise MV3
+        local is_protected="$sw_origin_unread"
+        local sw_host
+        while [[ "$is_protected" == "false" ]] && IFS= read -r sw_host; do
+            sw_host="${sw_host#*://}"
+            [[ -n "$sw_host" ]] || continue
+            for protected_domain in "${PROTECTED_SW_DOMAINS[@]}"; do
+                if [[ "$sw_host" == *"$protected_domain"* ]]; then
+                    is_protected=true
+                    break 2
+                fi
+            done
+        done <<< "$sw_origin_hosts"$'\n'"$domain"
+        [[ "$is_protected" == "true" ]] && protected_count=$((protected_count + 1))
+        # An extension worker's origin is chrome-extension://<id>, which is no
+        # domain on PROTECTED_SW_DOMAINS, even when the user added Chrome SW
+        # paths to their whitelist. Honor the whitelist explicitly, otherwise MV3
         # extensions lose their registered workers mid-session. See #724.
         if [[ "$is_protected" == "false" ]] && is_path_whitelisted "$cache_dir"; then
             is_protected=true
@@ -263,7 +290,7 @@ project_cache_has_indicators() {
     done
     find_args+=(")" "-print" "-quit")
 
-    run_with_timeout "$indicator_timeout" find "${find_args[@]}" 2> /dev/null | grep -q .
+    run_with_timeout "$indicator_timeout" find "${find_args[@]}" 2> /dev/null | grep . > /dev/null
 }
 
 # Discover candidate project roots without scanning the whole home directory.
@@ -333,6 +360,7 @@ discover_project_cache_roots() {
                     ;;
             esac
             mole_is_home_sync_folder_name "$base" && continue
+            mole_path_in_home_sync_folder "$dir" && continue
 
             (project_cache_has_indicators "$dir" 5 && echo "$dir" >> "$_indicator_tmp") < /dev/null &
             _indicator_pids+=($!)

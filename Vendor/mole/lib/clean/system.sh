@@ -2,7 +2,11 @@
 # System-Level Cleanup Module (requires sudo).
 set -euo pipefail
 
-_mole_system_module_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+_mole_src="${BASH_SOURCE[0]}"
+_mole_dir="${_mole_src%/*}"
+[[ "$_mole_dir" == "$_mole_src" ]] && _mole_dir="."
+_mole_system_module_dir="$(cd "$_mole_dir" && pwd)"
+unset _mole_src _mole_dir
 # shellcheck disable=SC1090
 source "$_mole_system_module_dir/snapshots.sh"
 
@@ -1048,7 +1052,7 @@ clean_time_machine_failed_backups() {
         return 0
     fi
     # Fast pre-check: skip entirely if Time Machine is not configured (no tmutil needed)
-    if ! defaults read /Library/Preferences/com.apple.TimeMachine AutoBackup 2> /dev/null | grep -qE '^[01]$'; then
+    if ! grep -qE '^[01]$' < <(defaults read /Library/Preferences/com.apple.TimeMachine AutoBackup 2> /dev/null); then
         debug_log "Time Machine: no incomplete backups found"
         return 0
     fi
@@ -1503,7 +1507,7 @@ clean_local_snapshots() {
     # The Time Machine row needs Time Machine configured and idle; snapshots
     # from other backup apps are listed either way (#1916).
     local include_tm=false
-    if defaults read /Library/Preferences/com.apple.TimeMachine AutoBackup 2> /dev/null | grep -qE '^[01]$'; then
+    if grep -qE '^[01]$' < <(defaults read /Library/Preferences/com.apple.TimeMachine AutoBackup 2> /dev/null); then
         start_section_spinner "Checking Time Machine status..."
         local rc_running=0
         tm_is_running || rc_running=$?

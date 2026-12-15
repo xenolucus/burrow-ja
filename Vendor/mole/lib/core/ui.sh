@@ -9,8 +9,16 @@ if [[ -n "${MOLE_UI_LOADED:-}" ]]; then
 fi
 readonly MOLE_UI_LOADED=1
 
-_MOLE_CORE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-[[ -z "${MOLE_BASE_LOADED:-}" ]] && source "$_MOLE_CORE_DIR/base.sh"
+if [[ -z "${MOLE_BASE_LOADED:-}" ]]; then
+    if [[ -z "${_MOLE_CORE_DIR:-}" ]]; then
+        _mole_src="${BASH_SOURCE[0]}"
+        _mole_dir="${_mole_src%/*}"
+        [[ "$_mole_dir" == "$_mole_src" ]] && _mole_dir="."
+        _MOLE_CORE_DIR="$(cd "$_mole_dir" && pwd)"
+        unset _mole_src _mole_dir
+    fi
+    source "$_MOLE_CORE_DIR/base.sh"
+fi
 
 # Timeout for the second key of a multi-key sequence (e.g. gg -> jump to top).
 # Bash 4.0+ accepts fractional `read -t` values; macOS default Bash 3.2 rejects
@@ -44,14 +52,28 @@ mole_report_program_status() {
 # can still differ. Bash 3.2's printf "'c" yields only the first byte, so
 # UTF-8 is decoded by hand in the C locale; no forks. Locked by
 # "get_display_width matches the Go width table" in core_common.bats.
-get_display_width() {
-    local str="$1"
+_mole_get_display_width_into() {
+    local _gdw_dest="$1"
+    local str="$2"
     local had_lc=${LC_ALL+x} old_lc="${LC_ALL:-}"
+
+    export LC_ALL=C
+    local byte_count=${#str}
+    # Pure ASCII always has byte width == char width == display width; avoid
+    # switching locales twice per row in tight selector/spinner loops.
+    if [[ "$str" != *[![:ascii:]]* ]]; then
+        if [[ -n "$had_lc" ]]; then
+            export LC_ALL="$old_lc"
+        else
+            unset LC_ALL
+        fi
+        printf -v "$_gdw_dest" '%d' "$byte_count"
+        return 0
+    fi
 
     export LC_ALL=en_US.UTF-8
     local char_count=${#str}
     export LC_ALL=C
-    local byte_count=${#str}
 
     local width=$char_count
     if ((byte_count != char_count)); then
@@ -259,19 +281,32 @@ get_display_width() {
     else
         unset LC_ALL
     fi
-    echo "$width"
+    printf -v "$_gdw_dest" '%d' "$width"
+}
+
+get_display_width() {
+    local _gdw_out=0
+    _mole_get_display_width_into _gdw_out "$1"
+    echo "$_gdw_out"
 }
 
 # Truncate string by display width (handles CJK)
-truncate_by_display_width() {
-    local str="$1"
-    local max_width="$2"
-    local current_width
-    current_width=$(get_display_width "$str")
+_mole_truncate_by_display_width_into() {
+    local _tbw_dest="$1"
+    local str="$2"
+    local max_width="$3"
+    local _tbw_current_width=0
+    _mole_get_display_width_into _tbw_current_width "$str"
 
-    if [[ $current_width -le $max_width ]]; then
-        # printf, not echo: a string such as "-n" or "-e" is an echo option.
-        printf '%s\n' "$str"
+    if [[ $_tbw_current_width -le $max_width ]]; then
+        printf -v "$_tbw_dest" '%s' "$str"
+        return
+    fi
+
+    if [[ "$str" != *[![:ascii:]]* ]]; then
+        local _tbw_cut=$((max_width - 3))
+        ((_tbw_cut < 0)) && _tbw_cut=0
+        printf -v "$_tbw_dest" '%s...' "${str:0:_tbw_cut}"
         return
     fi
 
@@ -333,7 +368,14 @@ truncate_by_display_width() {
         unset LC_ALL
     fi
 
-    printf '%s...\n' "$truncated"
+    printf -v "$_tbw_dest" '%s...' "$truncated"
+}
+
+truncate_by_display_width() {
+    local _tbw_out=""
+    _mole_truncate_by_display_width_into _tbw_out "$1" "$2"
+    # printf, not echo: a string such as "-n" or "-e" is an echo option.
+    printf '%s\n' "$_tbw_out"
 }
 
 # Shorten to max_width columns by cutting the middle and joining the ends with
@@ -562,6 +604,8 @@ create_inline_spinner_control_dir() {
     MOLE_TEMP_DIRS+=("$INLINE_SPINNER_CONTROL_DIR")
 }
 
+_INLINE_SPINNER_LAST_MSG=""
+
 # Keep spinner message on one line and avoid wrapping/noisy output on narrow terminals.
 format_spinner_message() {
     local message="$1"
@@ -569,8 +613,13 @@ format_spinner_message() {
     message="${message//$'\n'/ }"
 
     local cols=80
-    if command -v tput > /dev/null 2>&1; then
-        cols=$(tput cols 2> /dev/null || echo "80")
+    if [[ -n "${COLUMNS:-}" && "$COLUMNS" =~ ^[0-9]+$ && "$COLUMNS" -gt 0 ]]; then
+        cols="$COLUMNS"
+    else
+        if command -v tput > /dev/null 2>&1; then
+            cols=$(tput cols 2> /dev/null || echo "80")
+        fi
+        [[ "$cols" =~ ^[0-9]+$ && "$cols" -gt 0 ]] || cols=80
     fi
     [[ "$cols" =~ ^[0-9]+$ ]] || cols=80
 
@@ -584,8 +633,10 @@ format_spinner_message() {
     # counts bytes under LC_ALL=C or characters otherwise, neither of which is
     # the width a CJK name takes, and a byte slice splits a character.
     if [[ "$message" == *[![:ascii:]]* ]]; then
-        if (($(get_display_width "$message") > available)); then
-            message=$(truncate_by_display_width "$message" "$available")
+        local _fsm_width=0
+        _mole_get_display_width_into _fsm_width "$message"
+        if ((_fsm_width > available)); then
+            _mole_truncate_by_display_width_into message "$message" "$available"
         fi
     elif [[ ${#message} -gt $available ]]; then
         message="${message:0:$((available - 3))}..."
@@ -599,6 +650,7 @@ start_inline_spinner() {
     local message="$1"
     local display_message
     display_message=$(format_spinner_message "$message")
+    _INLINE_SPINNER_LAST_MSG="$display_message"
 
     if [[ -t 1 ]]; then
         if ! create_inline_spinner_control_dir; then
@@ -622,6 +674,8 @@ start_inline_spinner() {
         (
             local stop_file="$INLINE_SPINNER_STOP_FILE"
             local msg_file="$INLINE_SPINNER_MSG_FILE"
+            local _sleep_pid=""
+            trap '[[ -n "$_sleep_pid" ]] && kill "$_sleep_pid" 2> /dev/null || true; rm -f "$stop_file" 2> /dev/null || true; exit 0' TERM
             mo_load_spinner_frames
             local i=0
             local current_message="$display_message"
@@ -630,7 +684,7 @@ start_inline_spinner() {
             # Clear line on first output to prevent text remnants from previous messages
             printf "\r\033[2K" >&2 || true
 
-            # Cooperative exit: check for stop file instead of relying on signals
+            # Cooperative exit on stop_file, interrupted immediately via SIGTERM.
             while [[ ! -f "$stop_file" ]]; do
                 local c="${MO_SPINNER_FRAMES[$((i % ${#MO_SPINNER_FRAMES[@]}))]}"
                 # Re-read the message each frame; erase the line only when the
@@ -647,7 +701,10 @@ start_inline_spinner() {
                 # Output to stderr to avoid interfering with stdout
                 printf "${frame_lead}${MOLE_SPINNER_PREFIX:-}${BLUE}%s${NC} %s" "$c" "$current_message" >&2 || break
                 i=$((i + 1))
-                /bin/sleep 0.08
+                /bin/sleep 0.08 &
+                _sleep_pid=$!
+                wait "$_sleep_pid" 2> /dev/null || true
+                _sleep_pid=""
             done
 
             # Clean up stop file before exiting
@@ -663,22 +720,11 @@ start_inline_spinner() {
 
 stop_inline_spinner() {
     if [[ -n "$INLINE_SPINNER_PID" ]]; then
-        # Cooperative stop: create stop file to signal spinner to exit
+        # Cooperative stop plus SIGTERM interrupts the frame sleep immediately.
         if [[ -n "$INLINE_SPINNER_STOP_FILE" ]]; then
             touch "$INLINE_SPINNER_STOP_FILE" 2> /dev/null || true
         fi
-
-        # Wait briefly for cooperative exit
-        local wait_count=0
-        while kill -0 "$INLINE_SPINNER_PID" 2> /dev/null && [[ $wait_count -lt 5 ]]; do
-            /bin/sleep 0.05 2> /dev/null || true
-            wait_count=$((wait_count + 1))
-        done
-
-        # Only use SIGKILL as last resort if process is stuck
-        if kill -0 "$INLINE_SPINNER_PID" 2> /dev/null; then
-            kill -KILL "$INLINE_SPINNER_PID" 2> /dev/null || true
-        fi
+        kill -TERM "$INLINE_SPINNER_PID" 2> /dev/null || true
 
         wait "$INLINE_SPINNER_PID" 2> /dev/null || true
 
@@ -692,6 +738,7 @@ stop_inline_spinner() {
         INLINE_SPINNER_STOP_FILE=""
         INLINE_SPINNER_MSG_FILE=""
         INLINE_SPINNER_CONTROL_DIR=""
+        _INLINE_SPINNER_LAST_MSG=""
 
         # Clear the line - use \033[2K to clear entire line, not just to end
         [[ -t 2 ]] && printf "\r\033[2K" >&2 || true
@@ -708,6 +755,9 @@ update_inline_spinner_message() {
 
     local display_message
     display_message=$(format_spinner_message "$message")
+    if [[ "$display_message" == "$_INLINE_SPINNER_LAST_MSG" ]]; then
+        return 0
+    fi
 
     # Write-then-rename so the spinner never reads a half-truncated file.
     local tmp_file
@@ -720,6 +770,7 @@ update_inline_spinner_message() {
         rm -f "$tmp_file" 2> /dev/null || true
         return 1
     fi
+    _INLINE_SPINNER_LAST_MSG="$display_message"
     return 0
 }
 
@@ -741,41 +792,41 @@ mo_load_spinner_frames() {
 }
 
 # Format relative time for compact display (e.g., 3d ago)
-format_last_used_summary() {
-    local value="$1"
+_mole_format_last_used_summary_into() {
+    local _flus_dest="$1"
+    local _flus_val="$2"
+    local _flus_out=""
 
-    case "$value" in
+    case "$_flus_val" in
         "" | "Unknown")
-            echo "Unknown"
-            return 0
+            _flus_out="Unknown"
             ;;
         "Never" | "Recent" | "Today" | "Yesterday" | "This year" | "Old")
-            echo "$value"
-            return 0
+            _flus_out="$_flus_val"
+            ;;
+        *)
+            if [[ $_flus_val =~ ^([0-9]+)[[:space:]]+days?\ ago$ ]]; then
+                _flus_out="${BASH_REMATCH[1]}d ago"
+            elif [[ $_flus_val =~ ^([0-9]+)[[:space:]]+weeks?\ ago$ ]]; then
+                _flus_out="${BASH_REMATCH[1]}w ago"
+            elif [[ $_flus_val =~ ^([0-9]+)[[:space:]]+months?\ ago$ ]]; then
+                _flus_out="${BASH_REMATCH[1]}m ago"
+            elif [[ $_flus_val =~ ^([0-9]+)[[:space:]]+month\(s\)\ ago$ ]]; then
+                _flus_out="${BASH_REMATCH[1]}m ago"
+            elif [[ $_flus_val =~ ^([0-9]+)[[:space:]]+years?\ ago$ ]]; then
+                _flus_out="${BASH_REMATCH[1]}y ago"
+            else
+                _flus_out="$_flus_val"
+            fi
             ;;
     esac
+    printf -v "$_flus_dest" '%s' "$_flus_out"
+}
 
-    if [[ $value =~ ^([0-9]+)[[:space:]]+days?\ ago$ ]]; then
-        echo "${BASH_REMATCH[1]}d ago"
-        return 0
-    fi
-    if [[ $value =~ ^([0-9]+)[[:space:]]+weeks?\ ago$ ]]; then
-        echo "${BASH_REMATCH[1]}w ago"
-        return 0
-    fi
-    if [[ $value =~ ^([0-9]+)[[:space:]]+months?\ ago$ ]]; then
-        echo "${BASH_REMATCH[1]}m ago"
-        return 0
-    fi
-    if [[ $value =~ ^([0-9]+)[[:space:]]+month\(s\)\ ago$ ]]; then
-        echo "${BASH_REMATCH[1]}m ago"
-        return 0
-    fi
-    if [[ $value =~ ^([0-9]+)[[:space:]]+years?\ ago$ ]]; then
-        echo "${BASH_REMATCH[1]}y ago"
-        return 0
-    fi
-    echo "$value"
+format_last_used_summary() {
+    local _flus_res=""
+    _mole_format_last_used_summary_into _flus_res "$1"
+    echo "$_flus_res"
 }
 
 # Check if terminal has Full Disk Access

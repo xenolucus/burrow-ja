@@ -3,6 +3,11 @@
 # Core definitions, constants, and basic utility functions used by all modules
 
 set -euo pipefail
+# An exported SHELLOPTS=noclobber or a BASH_ENV running `set -C` reaches every
+# Mole script, and `>` into a file mktemp already created then fails with
+# "cannot overwrite existing file". Mole writes its own scratch and rewrite
+# files that way in many places, so noclobber is turned off once at load.
+set +C
 
 # Prevent multiple sourcing
 if [[ -n "${MOLE_BASE_LOADED:-}" ]]; then
@@ -230,6 +235,7 @@ declare -a DEFAULT_WHITELIST_PATTERNS=(
     "$HOME/Library/Caches/JetBrains*"
     "$HOME/Library/Caches/com.jetbrains.toolbox*"
     "$HOME/Library/Caches/tealdeer/tldr-pages"
+    "$HOME/Library/Caches/tlrc"
     "$HOME/Library/Application Support/JetBrains*"
     "$HOME/Library/Caches/com.apple.finder"
     "$HOME/Library/Mobile Documents*"
@@ -944,6 +950,10 @@ mole_path_in_home_sync_folder() {
         for root in "$home_root" "$physical_home"; do
             [[ -n "$root" ]] || continue
             case "$candidate" in
+                "$root/Library/CloudStorage" | "$root/Library/CloudStorage/"* | \
+                    "$root/Library/Mobile Documents" | "$root/Library/Mobile Documents/"*)
+                    return 0
+                    ;;
                 "$root"/?*)
                     rel="${candidate#"$root"/}"
                     top="${rel%%/*}"
@@ -989,11 +999,21 @@ _mole_escape_log_value() {
 
 # Wait in the owning shell so Bash 3.2 can reap any completed scan worker.
 # The first argument names a caller variable receiving the completed PID;
-# the return status belongs to that worker, or to an interrupted polling sleep.
+# the return status belongs to that worker, or to an interrupted wait/sleep.
+# Wait directly on a single remaining worker so a trapped signal interrupts
+# immediately instead of polling external sleep in Bash 3.2.
 mole_wait_for_any_worker() {
     local _wait_output_name="$1"
     shift
     local _wait_pid _wait_status
+    if [[ $# -eq 1 ]]; then
+        _wait_status=0
+        { wait "$1"; } 2> /dev/null || _wait_status=$?
+        if [[ $_wait_status -lt 128 ]] || ! kill -0 "$1" 2> /dev/null; then
+            printf -v "$_wait_output_name" '%s' "$1"
+        fi
+        return "$_wait_status"
+    fi
     while [[ $# -gt 0 ]]; do
         for _wait_pid in "$@"; do
             if kill -0 "$_wait_pid" 2> /dev/null; then
@@ -1001,7 +1021,7 @@ mole_wait_for_any_worker() {
             fi
             printf -v "$_wait_output_name" '%s' "$_wait_pid"
             _wait_status=0
-            wait "$_wait_pid" 2> /dev/null || _wait_status=$?
+            { wait "$_wait_pid"; } 2> /dev/null || _wait_status=$?
             return "$_wait_status"
         done
         sleep 0.02 || return $?
@@ -1105,11 +1125,13 @@ ensure_user_dir() {
         target_path="${target_path/#\~/$HOME}"
     fi
 
-    mkdir -p "$target_path" 2> /dev/null || true
-
     if ! is_root_user; then
+        [[ -d "$target_path" ]] && return 0
+        mkdir -p "$target_path" 2> /dev/null || true
         return 0
     fi
+
+    mkdir -p "$target_path" 2> /dev/null || true
 
     local sudo_user="${SUDO_USER:-}"
     if [[ -z "$sudo_user" || "$sudo_user" == "root" ]]; then
@@ -1172,8 +1194,19 @@ ensure_user_file() {
         target_path="${target_path/#\~/$HOME}"
     fi
 
-    ensure_user_dir "$(dirname "$target_path")"
-    touch "$target_path" 2> /dev/null || true
+    if ! is_root_user && [[ -f "$target_path" && -w "$target_path" ]]; then
+        return 0
+    fi
+
+    local parent_dir="."
+    if [[ "$target_path" == */* ]]; then
+        parent_dir="${target_path%/*}"
+        [[ -n "$parent_dir" ]] || parent_dir="/"
+    fi
+    ensure_user_dir "$parent_dir"
+    if [[ ! -e "$target_path" ]]; then
+        : >> "$target_path" 2> /dev/null || touch "$target_path" 2> /dev/null || true
+    fi
 
     if ! is_root_user; then
         return 0
@@ -1429,7 +1462,7 @@ mole_review_row() {
     local line="  ${YELLOW}${ICON_REVIEW}${NC} ${shown}"
     [[ -n "$value" ]] && line+=" · ${GREEN}${value}${NC}"
     [[ -n "$fact" ]] && line+=" · ${GRAY}${fact}${NC}"
-    echo -e "${line}${tail}"
+    printf '%s\n' "${line}${tail}"
 }
 
 # "a", "a and b", "a, b and c", then "a, b, c and 2 more".
@@ -1546,6 +1579,18 @@ _mole_darwin_user_temp_dir() {
 # file with one link or an empty folder. Only the Darwin temp root qualifies,
 # never /tmp or a TMPDIR pointed at a user folder. Mole Mac's
 # TemporaryRootLeftoverPolicy applies the same contract.
+_mole_prune_stamp_is_fresh() {
+    local stamp="$1"
+    local max_age_minutes="$2"
+    [[ -f "$stamp" && ! -L "$stamp" ]] || return 1
+    local stamp_mtime stamp_now stamp_age
+    stamp_mtime=$(get_file_mtime "$stamp")
+    stamp_now=$(get_epoch_seconds)
+    [[ "$stamp_mtime" =~ ^[0-9]+$ && "$stamp_now" =~ ^[0-9]+$ && $stamp_mtime -gt 0 && $stamp_now -gt 0 ]] || return 1
+    stamp_age=$((stamp_now - stamp_mtime))
+    [[ $stamp_age -ge 0 && $stamp_age -lt $((max_age_minutes * 60)) ]]
+}
+
 prune_stale_mole_tmpdir_leftovers() {
     local root="${1:-}"
     local max_age_minutes="${MOLE_TEMP_STALE_MINUTES:-1440}"
@@ -1554,6 +1599,13 @@ prune_stale_mole_tmpdir_leftovers() {
     [[ "$max_age_minutes" =~ ^[0-9]+$ ]] || max_age_minutes=1440
     is_root_user && return 0
     [[ -n "$root" && -d "$root" && ! -L "$root" && -O "$root" ]] || return 0
+
+    # Check an owned non-/tmp stamp before running getconf/ps/id on every CLI start.
+    if [[ "$root" != /tmp && "$root" != /private/tmp ]] &&
+        [[ -O "$root/mole.prune-stamp" ]] &&
+        _mole_prune_stamp_is_fresh "$root/mole.prune-stamp" "$max_age_minutes"; then
+        return 0
+    fi
 
     darwin_temp=$(_mole_darwin_user_temp_dir) || return 0
     [[ -n "$darwin_temp" ]] || return 0
@@ -1567,7 +1619,8 @@ prune_stale_mole_tmpdir_leftovers() {
     local live_pids uid
     live_pids=$(ps -axo pid= 2> /dev/null | tr -d ' ') || return 0
     [[ "$live_pids" =~ [0-9] ]] || return 0
-    uid=$(id -u 2> /dev/null) || return 0
+    uid="${EUID:-}"
+    [[ "$uid" =~ ^[0-9]+$ ]] || uid=$(id -u 2> /dev/null) || return 0
     [[ "$uid" =~ ^[0-9]+$ ]] || return 0
 
     # Names stay relative to the root so no path is rebuilt from text. Each
@@ -1586,16 +1639,8 @@ prune_stale_mole_tmpdir_leftovers() {
         # A stamp from the future (the clock was set back) is expired, not
         # fresh, so the age must be 0 <= age < window.
         local stamp="mole.prune-stamp"
-        if [[ -f "$stamp" && ! -L "$stamp" ]]; then
-            local stamp_mtime stamp_now stamp_age
-            stamp_mtime=$(get_file_mtime "$stamp")
-            stamp_now=$(get_epoch_seconds)
-            if [[ "$stamp_mtime" =~ ^[0-9]+$ && "$stamp_now" =~ ^[0-9]+$ && $stamp_mtime -gt 0 && $stamp_now -gt 0 ]]; then
-                stamp_age=$((stamp_now - stamp_mtime))
-                if [[ $stamp_age -ge 0 && $stamp_age -lt $((max_age_minutes * 60)) ]]; then
-                    exit 0
-                fi
-            fi
+        if _mole_prune_stamp_is_fresh "$stamp" "$max_age_minutes"; then
+            exit 0
         fi
 
         # One listing of the root that also answers every attribute question,

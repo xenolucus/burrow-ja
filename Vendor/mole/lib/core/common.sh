@@ -10,7 +10,11 @@ if [[ -n "${MOLE_COMMON_LOADED:-}" ]]; then
 fi
 readonly MOLE_COMMON_LOADED=1
 
-_MOLE_CORE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+_mole_src="${BASH_SOURCE[0]}"
+_mole_dir="${_mole_src%/*}"
+[[ "$_mole_dir" == "$_mole_src" ]] && _mole_dir="."
+_MOLE_CORE_DIR="$(cd "$_mole_dir" && pwd)"
+unset _mole_src _mole_dir
 
 # Load core modules
 source "$_MOLE_CORE_DIR/base.sh"
@@ -82,6 +86,8 @@ mole_identity_in_list() {
 # endpoint, 2 when the answer is unknown, and a signal status unchanged.
 mole_docker_endpoint_is_local() {
     command -v docker > /dev/null 2>&1 || return 1
+    # Asked on every call: a docker context use during the run must not leave
+    # a later prune trusting an earlier local answer.
     local host="" rc=0
     host=$(run_with_timeout "$MOLE_TIMEOUT_SHORT_QUERY_SEC" docker context inspect --format '{{.Endpoints.docker.Host}}' 2> /dev/null) || rc=$?
     if [[ $rc -ne 0 ]]; then
@@ -195,6 +201,18 @@ _mole_homebrew_update_abort() {
     exit 130
 }
 
+# Show why brew update failed and what to do next; brew upgrade then worked
+# from the formula data already on disk.
+_mole_print_brew_refresh_failure() {
+    local output="$1" status="$2"
+    if [[ -n "$output" ]]; then
+        printf '%s\n' "$output"
+    else
+        printf 'brew update exited with status %s\n' "$status"
+    fi
+    printf 'Fix what brew update reports, then run mo update again.\n'
+}
+
 # Update via Homebrew
 update_via_homebrew() {
     local current_version="$1"
@@ -237,8 +255,14 @@ update_via_homebrew() {
         run_with_interruptible_timeout "$brew_upgrade_timeout" brew upgrade mole > "$temp_upgrade" 2>&1 || upgrade_status=$?
     [[ "$upgrade_status" -ne 130 ]] || _mole_homebrew_update_abort "$temp_update" "$temp_upgrade"
 
-    local upgrade_output
+    local upgrade_output update_output=""
     upgrade_output=$(cat "$temp_upgrade")
+    # brew upgrade runs with HOMEBREW_NO_AUTO_UPDATE, so after a failed
+    # refresh it compares against the formula data already on disk and cannot
+    # tell whether a newer Mole was released.
+    if [[ "$update_status" -ne 0 ]]; then
+        update_output=$(cat "$temp_update" 2> /dev/null || true)
+    fi
 
     if [[ -t 1 ]]; then
         stop_inline_spinner
@@ -259,15 +283,22 @@ update_via_homebrew() {
             printf 'brew upgrade mole exited with status %s\n' "$upgrade_status" >&2
         fi
         return 1
-    elif echo "$upgrade_output" | grep -q "already installed"; then
+    elif grep -q "already installed" <<< "$upgrade_output"; then
         local installed_version
         installed_version=$(HOMEBREW_NO_ENV_HINTS=1 HOMEBREW_NO_AUTO_UPDATE=1 \
             run_with_timeout "$MOLE_TIMEOUT_PKG_LIST_SEC" brew list --versions mole 2> /dev/null | awk '{print $2}')
         [[ -z "$installed_version" ]] && installed_version=$(run_with_timeout "$MOLE_TIMEOUT_QUICK_DETECT_SEC" \
             mo --version 2> /dev/null | awk '/Mole version/ {print $3; exit}' || true)
-        echo ""
-        echo -e "${GREEN}${ICON_SUCCESS}${NC} Already on latest version, ${installed_version:-$current_version}"
-        echo ""
+        # A failed refresh is reported but does not fail the update: brew
+        # update also exits non-zero when an unrelated tap cannot be fetched.
+        if [[ "$update_status" -ne 0 ]]; then
+            log_warning "Could not refresh Homebrew, so Mole could not check for a version newer than ${installed_version:-$current_version}"
+            _mole_print_brew_refresh_failure "$update_output" "$update_status"
+        else
+            echo ""
+            echo -e "${GREEN}${ICON_SUCCESS}${NC} Already on latest version, ${installed_version:-$current_version}"
+            echo ""
+        fi
     else
         echo "$upgrade_output" | grep -Ev "^(==>|Updating Homebrew|Warning:)" || true
         local new_version
@@ -276,7 +307,13 @@ update_via_homebrew() {
         [[ -z "$new_version" ]] && new_version=$(run_with_timeout "$MOLE_TIMEOUT_QUICK_DETECT_SEC" \
             mo --version 2> /dev/null | awk '/Mole version/ {print $3; exit}' || true)
         echo ""
-        echo -e "${GREEN}${ICON_SUCCESS}${NC} Updated to latest version, ${new_version:-$current_version}"
+        if [[ "$update_status" -ne 0 ]]; then
+            echo -e "${GREEN}${ICON_SUCCESS}${NC} Updated to ${new_version:-$current_version}"
+            log_warning "Could not refresh Homebrew, so this may not be the latest version"
+            _mole_print_brew_refresh_failure "$update_output" "$update_status"
+        else
+            echo -e "${GREEN}${ICON_SUCCESS}${NC} Updated to latest version, ${new_version:-$current_version}"
+        fi
         echo ""
         # Record the update before the network highlights fetch, so Ctrl-C
         # during that fetch cannot drop the row for a change already made.

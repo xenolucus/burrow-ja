@@ -15,7 +15,11 @@ fi
 export LC_ALL=C
 export LANG=C
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+_mole_src="${BASH_SOURCE[0]}"
+_mole_dir="${_mole_src%/*}"
+[[ "$_mole_dir" == "$_mole_src" ]] && _mole_dir="."
+SCRIPT_DIR="$(cd "$_mole_dir" && pwd)"
+unset _mole_src _mole_dir
 source "$SCRIPT_DIR/../lib/core/common.sh"
 
 source "$SCRIPT_DIR/../lib/core/sudo.sh"
@@ -683,6 +687,13 @@ cleanup() {
     stop_sudo_session
 
     show_cursor
+
+    # Close any open clean session started before an early exit, prompt cancel,
+    # or signal trap. Normal runs already called log_operation_session_end and
+    # cleared _MOLE_OPLOG_RUN_COMMAND.
+    if [[ "${_MOLE_OPLOG_RUN_COMMAND:-}" == "clean" ]]; then
+        log_operation_session_end "clean" "${files_cleaned:-0}" "${total_size_cleaned:-0}"
+    fi
 
     [[ -n "$CLEAN_STATUS_ON_SUCCESS" ]] || return 0
     case "$exit_code" in
