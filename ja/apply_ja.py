@@ -126,6 +126,8 @@ def main():
     shutil.copy2(KIT / "JA.swift", sources / "JA.swift")
     shutil.copy2(KIT / "MenuMetrics.swift", sources / "MenuMetrics.swift")
     shutil.copy2(KIT / "Updates.swift", sources / "Updates.swift")
+    shutil.copy2(KIT / "MoleUpdate.swift", sources / "MoleUpdate.swift")
+    shutil.copy2(KIT / "MoleUpdateTests.swift", OUT / "Tests/BurrowTests/MoleUpdateTests.swift")
     shutil.copy2(KIT / "ExternalClean.swift", sources / "ExternalClean.swift")
     shutil.copy2(KIT / "TotalsPage.swift", sources / "TotalsPage.swift")
     shutil.copy2(KIT / "DrivesPage.swift", sources / "DrivesPage.swift")

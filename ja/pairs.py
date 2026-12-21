@@ -78,6 +78,10 @@ T = {
 ],
 "Engine/Mole.swift": [
     q(r"Mole stopped with code \(code).", r"Mole がコード \(code) で停止しました。"),
+    # The engine the app runs: an updated copy from Application Support when it is newer (ja/MoleUpdate.swift).
+    R('    static let root: URL = {', '    static let bundledRoot: URL = {'),
+    R('    static var executable: String', '    /// The engine the app runs: the updated copy when it is newer, else the bundled one.\n    static var root: URL { MoleUpdate.activeRoot }\n\n    static var executable: String'),
+    R('    // MARK: - Process bookkeeping\n', '    // MARK: - Process bookkeeping\n\n    /// True while a Mole process the app started is alive. An engine is never swapped during one.\n    static var hasRunning: Bool { liveLock.withLock { !livePIDs.isEmpty } }\n\n'),
 ],
 "Engine/Reports.swift": [
     R(r'''"\(items.formatted()) item\(items == 1 ? "" : "s")"''', r'''"\(items.formatted()) 項目"'''),
@@ -307,7 +311,7 @@ T = {
 ],
 "Features/SettingsPage.swift": [
     R('VStack(alignment: .leading, spacing: 18) {\n            HStack(alignment: .top, spacing: 18) {\n                PathListCard(', 'VStack(alignment: .leading, spacing: 18) {\n            MaxCleanCard(entries: $whitelist)\n\n            HStack(alignment: .top, spacing: 18) {\n                PathListCard('),
-    R('GlowCard(glow: .ember, style: .rim, padding: 22) {', 'WindowSizeCard()\n\n            UpdatesCard()\n\n            AlertsCard()\n\n            ContentCard()\n\n            ExperimentalCard()\n\n            GlowCard(glow: .ember, style: .rim, padding: 22) {'),
+    R('GlowCard(glow: .ember, style: .rim, padding: 22) {', 'WindowSizeCard()\n\n            UpdatesCard()\n\n            MoleUpdateCard()\n\n            AlertsCard()\n\n            ContentCard()\n\n            ExperimentalCard()\n\n            GlowCard(glow: .ember, style: .rim, padding: 22) {'),
     q("Protected paths", "保護パス"), q("Clean, Optimize and Slim never touch these. Wildcards like * work.", "クリーン、最適化、スリム化はここを変更しません。* などのワイルドカードも使えます。"),
     q("Project scan folders", "プロジェクトのスキャン対象"), q("Where Projects looks for build folders.", "ビルドフォルダを探す場所です。"),
     q("Your whole home folder is slow to scan and can time out. Project folders work best.", "ホームフォルダ全体は時間がかかり、タイムアウトすることがあります。プロジェクトフォルダの指定をおすすめします。"),
