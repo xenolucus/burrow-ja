@@ -6,8 +6,8 @@ import SwiftUI
 ///
 /// The new engine lives in Application Support, because the app bundle is signed and must not change.
 /// It is used only while it is newer than the bundled engine, so a Burrow JA update that bundles a
-/// newer Mole takes over again by itself. Every file is checked against the release's SHA256SUMS,
-/// the parser strings are checked as CI does, and `mole --version` must report the new version
+/// newer Mole takes over again by itself. The two binaries are checked against the release's
+/// SHA256SUMS; the scripts come from the same tag over HTTPS, as the release has no sum for them. The parser strings are checked as CI does, and `mole --version` must report the new version
 /// before anything is swapped in.
 enum MoleUpdate {
     static let repo = "tw93/Mole"
@@ -294,8 +294,7 @@ struct MoleUpdateCard: View {
     }
 
     private var currentLabel: String {
-        let installed = MoleUpdate.installedVersion != nil
-        let source = installed ? "更新版" : "同梱版"
+        let source = MoleUpdate.activeRoot == MoleUpdate.installRoot ? "更新版" : "同梱版"
         return "使用中: \(source) \(Mole.version)。Mole の掃除はこの版で動きます。"
     }
 
