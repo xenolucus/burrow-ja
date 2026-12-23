@@ -78,6 +78,9 @@ T = {
 ],
 "Engine/Mole.swift": [
     q(r"Mole stopped with code \(code).", r"Mole がコード \(code) で停止しました。"),
+    # proc_listchildpids returns a count, not bytes. Dividing it hid up to three children, so Stop never reached them.
+    R('        let bytes = proc_listchildpids(', '        let count = proc_listchildpids('),
+    R('        guard bytes > 0 else { return [] }\n        return Array(buffer.prefix(Int(bytes) / MemoryLayout<pid_t>.size))', '        guard count > 0 else { return [] }\n        return Array(buffer.prefix(Int(count)))'),
     # The engine the app runs: an updated copy from Application Support when it is newer (ja/MoleUpdate.swift).
     R('    static let root: URL = {', '    static let bundledRoot: URL = {'),
     R('    static var executable: String', '    /// The engine the app runs: the updated copy when it is newer, else the bundled one.\n    static var root: URL { MoleUpdate.activeRoot }\n\n    static var executable: String'),
